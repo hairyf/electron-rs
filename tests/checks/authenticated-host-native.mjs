@@ -23,20 +23,20 @@ function run(extraEnv) {
     child.once('exit', code => { clearTimeout(timer); resolve({ code, stdout, stderr }) })
   })
 }
-function assertPass(output) {
+function assertPass(output, expected) {
   assert.equal(output.code, 0, output.stderr)
-  assert.match(output.stderr, /native authenticated-host: PASS/)
+  assert.match(output.stderr, expected)
   assert.doesNotMatch(output.stderr, /UnhandledPromiseRejection|navigate failed|MaxListenersExceededWarning/)
 }
 try {
   const first = await run({ AUTHENTICATED_HOST_PHASE: 'write' })
-  assertPass(first)
+  assertPass(first, /native authenticated-host: PASS/)
   const announced = first.stderr.match(/^native: origin (\S+)$/m)
   assert.ok(announced, 'fixture must announce the origin shared by both launches')
   const port = new URL(announced[1]).port
   assert.notEqual(port, '')
   const second = await run({ AUTHENTICATED_HOST_PHASE: 'read', AUTHENTICATED_HOST_PORT: port })
-  assertPass(second)
+  assertPass(second, /native authenticated-host \(read\): PASS/)
   console.log('native authenticated-host: PASS (persistent session survives relaunch)')
 } finally {
   rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
