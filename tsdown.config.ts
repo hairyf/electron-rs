@@ -2,7 +2,7 @@ import { defineConfig } from 'tsdown'
 
 export default defineConfig({
   fixedExtension: true,
-  entry: ['src-ts/**/*.ts'],
+  entry: ['src-ts/**/*.ts', '!src-ts/socket/table.ts'],
   root: 'src-ts',
   unbundle: true,
   platform: 'node',
@@ -11,7 +11,7 @@ export default defineConfig({
   clean: true,
   dts: false,
   minify: true,
-  treeshake: false,
+  treeshake: true,
   outDir: 'assets',
   deps: { neverBundle: ['electron'] },
 })

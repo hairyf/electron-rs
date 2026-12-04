@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import { Menu, nativeImage } from 'electron'
 import type { App, BaseWindow, BrowserWindow, Display, MenuItemConstructorOptions, NativeImage, NativeTheme, Rectangle, WebContents } from 'electron'
-import { displayForBounds, displayForScale, findDisplay, type DisplayInfo, type DisplaySource } from './display'
+import { centeredPosition, displayForBounds, displayForScale, findDisplay, type DisplayInfo, type DisplaySource } from './display'
 import { readContentsTheme } from './native/theme'
 import type { AppKit } from './native/appkit'
 
@@ -57,6 +57,7 @@ type NativeWindow = BaseWindow & {
 }
 type FullscreenRestore = { bounds: Rectangle; maximized: boolean }
 const DEVICE_PIXEL_RATIO_PROBE = 'window.devicePixelRatio'
+const METRICS_EVENTS = ['resize', 'move', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen'] as const
 
 export function menuTemplate(items: WindowMenuItem[], command: (id: number) => void): MenuItemConstructorOptions[] {
   return items.map(item => {
@@ -118,13 +119,8 @@ export class Window extends EventEmitter<WindowEvents> {
     if (this.env.platform === 'win32') this.applyAppDetails()
     if (this.env.platform === 'linux') this.setBackgroundColor(this.config.backgroundColor)
     if (this.env.platform === 'linux' && this.config.focusable === false) this.native.setFocusable(false)
-    this.native.on('resize', this.onMetricsChanged)
-    this.native.on('move', this.onMetricsChanged)
-    this.native.on('maximize', this.onMetricsChanged)
-    this.native.on('unmaximize', this.onMetricsChanged)
-    this.native.on('restore', this.onMetricsChanged)
-    this.native.on('enter-full-screen', this.onMetricsChanged)
-    this.native.on('leave-full-screen', this.onMetricsChanged)
+    const emitter = this.native as unknown as NodeJS.EventEmitter
+    for (const event of METRICS_EVENTS) emitter.on(event, this.onMetricsChanged)
     this.native.on('leave-full-screen', () => this.restoreFullscreen())
     this.native.on('app-command', this.onAppCommand)
     this.env.screen.on('display-metrics-changed', this.onMetricsChanged)
@@ -176,8 +172,7 @@ export class Window extends EventEmitter<WindowEvents> {
     }
     this.scaleContents.clear()
     const emitter = this.native as unknown as NodeJS.EventEmitter
-    for (const event of ['resize', 'move', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen'])
-      emitter.removeListener(event, this.onMetricsChanged)
+    for (const event of METRICS_EVENTS) emitter.removeListener(event, this.onMetricsChanged)
     emitter.removeListener('app-command', this.onAppCommand)
   }
 
@@ -225,7 +220,15 @@ export class Window extends EventEmitter<WindowEvents> {
     this.refreshScale()
   }
   get contentConstraints(): Record<string, number> {
-    return Object.fromEntries(Object.entries(this.constraints).map(([key, axis]) => [key, axis ? Math.round(axis.value / (axis.physical ? this.scale : 1)) : 0]))
+    return this.contentConstraintsFor(this.scale)
+  }
+  private contentConstraintsFor(scale: number): Record<string, number> {
+    const result: Record<string, number> = {}
+    for (const key in this.constraints) {
+      const axis = this.constraints[key as keyof SizeConstraints]
+      result[key] = axis ? Math.round(axis.value / (axis.physical ? scale : 1)) : 0
+    }
+    return result
   }
   physical(rect: Rectangle, scale = this.scale): Rectangle {
     if (this.env.platform === 'win32') return this.env.screen.dipToScreenRect(this.native as BrowserWindow, rect)
@@ -245,13 +248,16 @@ export class Window extends EventEmitter<WindowEvents> {
   }
   geometry(): WindowGeometry {
     const w = this.native
+    const scale = this.scale
+    const isMac = this.env.platform === 'darwin'
+    const handle = isMac ? w.getNativeWindowHandle() : undefined
     return {
-      scaleFactor: this.scale, bounds: this.physical(w.getBounds()), contentBounds: this.physical(w.getContentBounds()),
-      contentConstraints: this.contentConstraints, maximized: w.isMaximized(), minimized: w.isMinimized(), focused: w.isFocused(), visible: w.isVisible(),
-      fullscreen: w.isFullScreen() || (this.env.platform === 'darwin' && Boolean(w.isSimpleFullScreen?.())),
+      scaleFactor: scale, bounds: this.physical(w.getBounds(), scale), contentBounds: this.physical(w.getContentBounds(), scale),
+      contentConstraints: this.contentConstraintsFor(scale), maximized: w.isMaximized(), minimized: w.isMinimized(), focused: w.isFocused(), visible: w.isVisible(),
+      fullscreen: w.isFullScreen() || (isMac && Boolean(w.isSimpleFullScreen?.())),
       resizable: w.isResizable(), alwaysOnTop: w.isAlwaysOnTop(),
-      decorated: this.env.platform === 'darwin' ? this.env.appKit().isDecorated(w.getNativeWindowHandle()) : this.decorations,
-      title: w.getTitle(), maximizable: this.env.platform === 'darwin' ? this.env.appKit().isMaximizable(w.getNativeWindowHandle()) : w.isMaximizable(),
+      decorated: isMac ? this.env.appKit().isDecorated(handle!) : this.decorations,
+      title: w.getTitle(), maximizable: isMac ? this.env.appKit().isMaximizable(handle!) : w.isMaximizable(),
       minimizable: w.isMinimizable(), closable: this.env.platform === 'linux' ? this.closable : w.isClosable(),
     }
   }
@@ -291,16 +297,17 @@ export class Window extends EventEmitter<WindowEvents> {
     if (content.width <= 0 || content.height <= 0) return
     const frameWidth = Math.max(0, bounds.width - content.width), frameHeight = Math.max(0, bounds.height - content.height)
     const outer = (value: number | undefined, frame: number) => value && value > 0 ? value + frame : 0
-    const min = [outer(c.minWidth, frameWidth), outer(c.minHeight, frameHeight)] as const
-    const max = [outer(c.maxWidth, frameWidth), outer(c.maxHeight, frameHeight)] as const
-    const key = JSON.stringify([min, max]); if (key === this.appliedConstraints) return
+    const minW = outer(c.minWidth, frameWidth), minH = outer(c.minHeight, frameHeight)
+    const maxW = outer(c.maxWidth, frameWidth), maxH = outer(c.maxHeight, frameHeight)
+    const key = `${minW},${minH},${maxW},${maxH}`
+    if (key === this.appliedConstraints) return
     this.appliedConstraints = key
-    this.native.setMinimumSize(...min); this.native.setMaximumSize(...max)
+    this.native.setMinimumSize(minW, minH); this.native.setMaximumSize(maxW, maxH)
   }
   center(): void {
     if (this.env.platform === 'linux') { this.native.center?.(); return }
-    const bounds = this.native.getBounds(), area = this.display().workArea
-    this.native.setPosition(Math.round(area.x + (area.width - bounds.width) / 2), Math.round(area.y + (area.height - bounds.height) / 2))
+    const { x, y } = centeredPosition(this.env, this.native.getBounds(), this.scaleCache)
+    this.native.setPosition(x, y)
   }
   currentDisplay(): DisplayInfo { return displayForBounds(this.env, this.native.getBounds(), this.scaleCache) }
 
@@ -429,7 +436,6 @@ export class Window extends EventEmitter<WindowEvents> {
     this.cursor = { ...this.cursor, ...changes }
     return Promise.all(this.env.contents(this).map(contents => this.env.applyCursor(contents, this.cursor))).then(() => null)
   }
-  paintCursor(): Promise<null> { return this.setCursor({}) }
   setTheme(value: string | null | undefined): Promise<null> {
     const theme = normalizeTheme(value)
     const pending = this.themeQueue.then(async () => {
@@ -567,9 +573,6 @@ export function normalizeConstraint(input: ConstraintInput): SizeConstraint | nu
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error('invalid window size constraint')
   return { value, physical: typeof input === 'object' && input.physical === true }
 }
-export function toSizeConstraints(input: Record<string, ConstraintInput>): SizeConstraints {
-  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, normalizeConstraint(value)]))
-}
 export function normalizeTheme(theme: string | null | undefined): Theme {
   if (theme === 'dark' || theme === 'light') return theme
   if (theme == null || theme === 'system') return null
@@ -586,6 +589,10 @@ export function imageFromPayload(payload: IconPayload | undefined): NativeImage 
   const { width, height, rgba } = payload
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || !width || !height || !Array.isArray(rgba) || rgba.length !== width! * height! * 4 || !rgba.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) return null
   const bitmap = Buffer.from(rgba)
-  for (let index = 0; index < bitmap.length; index += 4) [bitmap[index], bitmap[index + 2]] = [bitmap[index + 2], bitmap[index]]
+  for (let index = 0; index < bitmap.length; index += 4) {
+    const r = bitmap[index]
+    bitmap[index] = bitmap[index + 2]
+    bitmap[index + 2] = r
+  }
   return nativeImage.createFromBitmap(bitmap, { width: width!, height: height! })
 }

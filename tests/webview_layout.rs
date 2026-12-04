@@ -1,15 +1,49 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, sync::OnceLock};
+
+fn observe(scenario: &str) -> &'static Value {
+    static BATCH: OnceLock<Value> = OnceLock::new();
+    let batch = BATCH.get_or_init(|| {
+        support::fixture_batch(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
+            &[
+                "geometry",
+                "monitors",
+                "native-state",
+                "layout",
+                "bounds",
+                "stale-bounds",
+                "settle-bounds",
+                "dispatch",
+                "devtools",
+                "rpc",
+                "main-window",
+                "effects",
+                "backgrounds",
+                "configuration",
+                "constraints",
+                "cursors",
+                "parent-menu",
+                "themes",
+                "popup-rejection",
+                "native-policy",
+                "linux-state",
+                "linux-focus",
+                "macos-center-focus",
+                "lifecycle",
+                "restore",
+                "guest-webview",
+            ],
+        )
+    });
+    &batch[scenario]
+}
 
 #[test]
 fn geometry_uses_native_mixed_dpi_screen_coordinates() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["geometry"],
-    ))
-    .unwrap();
+    let observed = observe("geometry");
 
     assert_eq!(observed["useContentSize"], true);
     assert_eq!(observed["cursor"], json!({ "x": 2280, "y": 80 }));
@@ -28,11 +62,7 @@ fn geometry_uses_native_mixed_dpi_screen_coordinates() {
 
 #[test]
 fn display_containment_uses_physical_windows_points_and_logical_unix_points() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["monitors"],
-    ))
-    .unwrap();
+    let observed = observe("monitors");
 
     let contained = json!(["primary", "primary", "secondary", "secondary", null, null, null, null]);
     assert_eq!(observed["physical"], contained);
@@ -46,11 +76,7 @@ fn display_containment_uses_physical_windows_points_and_logical_unix_points() {
 
 #[test]
 fn native_button_getters_ignore_request_mirrors_and_each_setter_calls_native_once() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["native-state"],
-    ))
-    .unwrap();
+    let observed = observe("native-state");
 
     let disabled = json!({ "maximizable": false, "minimizable": false, "closable": false });
     assert_eq!(observed["contrary"], disabled);
@@ -70,11 +96,7 @@ fn native_button_getters_ignore_request_mirrors_and_each_setter_calls_native_onc
 
 #[test]
 fn four_native_children_keep_url_ownership_and_resize_without_gaps_or_drift() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["layout"],
-    ))
-    .unwrap();
+    let observed = observe("layout");
 
     assert_eq!(observed["hostUrl"], Value::Null);
     assert_eq!(observed["hostHasWebContents"], false);
@@ -133,11 +155,7 @@ fn four_native_children_keep_url_ownership_and_resize_without_gaps_or_drift() {
 
 #[test]
 fn partial_mixed_unit_bounds_validate_and_reset_resize_proportions() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["bounds"],
-    ))
-    .unwrap();
+    let observed = observe("bounds");
 
     assert_eq!(
         observed["steps"],
@@ -172,11 +190,7 @@ fn partial_mixed_unit_bounds_validate_and_reset_resize_proportions() {
 
 #[test]
 fn stale_child_bounds_after_parent_resize_scale_instead_of_pinning_old_geometry() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["stale-bounds"],
-    ))
-    .unwrap();
+    let observed = observe("stale-bounds");
 
     assert_eq!(
         observed["initial"],
@@ -196,11 +210,7 @@ fn stale_child_bounds_after_parent_resize_scale_instead_of_pinning_old_geometry(
 
 #[test]
 fn stale_linux_resize_events_settle_to_the_latest_parent_bounds() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["settle-bounds"],
-    ))
-    .unwrap();
+    let observed = observe("settle-bounds");
 
     assert_eq!(
         observed["initial"],
@@ -222,11 +232,7 @@ fn stale_linux_resize_events_settle_to_the_latest_parent_bounds() {
 
 #[test]
 fn child_dispatch_and_close_never_target_the_unloaded_host() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["dispatch"],
-    ))
-    .unwrap();
+    let observed = observe("dispatch");
 
     assert_eq!(
         observed["evalScripts"],
@@ -261,11 +267,7 @@ fn child_dispatch_and_close_never_target_the_unloaded_host() {
 
 #[test]
 fn devtools_open_reuses_pending_operation_until_the_native_ready_event() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["devtools"],
-    ))
-    .unwrap();
+    let observed = observe("devtools");
 
     assert_eq!(
         observed["before"],
@@ -285,11 +287,7 @@ fn devtools_open_reuses_pending_operation_until_the_native_ready_event() {
 
 #[test]
 fn rpc_starts_native_calls_synchronously_but_drains_socket_frames_first() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["rpc"],
-    ))
-    .unwrap();
+    let observed = observe("rpc");
 
     assert_eq!(
         observed["closedSynchronously"], false,
@@ -322,11 +320,7 @@ fn rpc_starts_native_calls_synchronously_but_drains_socket_frames_first() {
 
 #[test]
 fn main_webview_dispatch_survives_failed_child_attach_and_stays_window_local() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["main-window"],
-    ))
-    .unwrap();
+    let observed = observe("main-window");
 
     assert_eq!(observed["attachError"], "attach failed");
     assert_eq!(observed["failedContentsDestroyed"], true);
@@ -355,11 +349,7 @@ fn main_webview_dispatch_survives_failed_child_attach_and_stays_window_local() {
 
 #[test]
 fn clearing_background_effects_restores_transparency_and_updated_color() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["effects"],
-    ))
-    .unwrap();
+    let observed = observe("effects");
 
     assert_eq!(observed["initialClear"], "#00000000");
     assert_eq!(
@@ -381,21 +371,13 @@ fn clearing_background_effects_restores_transparency_and_updated_color() {
 
 #[test]
 fn native_client_background_preserves_alpha_and_independent_webview_colors() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["backgrounds"],
-    ))
-    .unwrap();
-    assert_eq!(observed, json!({ "independent": true, "opaque": true }));
+    let observed = observe("backgrounds");
+    assert_eq!(*observed, json!({ "independent": true, "opaque": true }));
 }
 
 #[test]
 fn creation_uses_nested_config_and_applies_webview_preferences_before_navigation() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["configuration"],
-    ))
-    .unwrap();
+    let observed = observe("configuration");
 
     assert_eq!(
         observed["nested"],
@@ -441,11 +423,7 @@ fn creation_uses_nested_config_and_applies_webview_preferences_before_navigation
 
 #[test]
 fn content_constraints_keep_each_axis_and_reapply_frame_and_physical_units() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["constraints"],
-    ))
-    .unwrap();
+    let observed = observe("constraints");
 
     assert_eq!(
         observed["creation"],
@@ -505,11 +483,7 @@ fn content_constraints_keep_each_axis_and_reapply_frame_and_physical_units() {
 
 #[test]
 fn cursor_visibility_preserves_the_icon_across_navigation_and_new_children() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["cursors"],
-    ))
-    .unwrap();
+    let observed = observe("cursors");
 
     let crosshair = json!([{ "css": "* { cursor: crosshair !important }", "cssOrigin": "user" }]);
     let hidden = json!([{ "css": "* { cursor: none !important }", "cssOrigin": "user" }]);
@@ -530,11 +504,7 @@ fn cursor_visibility_preserves_the_icon_across_navigation_and_new_children() {
 
 #[test]
 fn parent_and_recursive_menu_dispatch_validate_ownership_and_ignore_closed_windows() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["parent-menu"],
-    ))
-    .unwrap();
+    let observed = observe("parent-menu");
 
     assert_eq!(observed["attached"], true);
     assert_eq!(observed["detached"], true);
@@ -577,11 +547,7 @@ fn parent_and_recursive_menu_dispatch_validate_ownership_and_ignore_closed_windo
 
 #[test]
 fn per_window_theme_emulates_owned_pages_and_cleans_native_listeners() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["themes"],
-    ))
-    .unwrap();
+    let observed = observe("themes");
 
     let dark = json!({ "method": "Emulation.setEmulatedMedia",
         "params": { "features": [{ "name": "prefers-color-scheme", "value": "dark" }] } });
@@ -617,11 +583,7 @@ fn per_window_theme_emulates_owned_pages_and_cleans_native_listeners() {
 
 #[test]
 fn rejected_popup_plans_destroy_shells_restore_nested_context_and_preserve_accepted_guests() {
-  let observed: Value = serde_json::from_str(&support::node(
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-    &["popup-rejection"],
-  ))
-  .unwrap();
+  let observed = observe("popup-rejection");
 
   let rejected = observed["rejected"].as_array().unwrap();
   let cases = [
@@ -654,11 +616,7 @@ fn rejected_popup_plans_destroy_shells_restore_nested_context_and_preserve_accep
 
 #[test]
 fn native_policy_covers_preferences_popup_cleanup_explicit_close_and_disconnect() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["native-policy"],
-    ))
-    .unwrap();
+    let observed = observe("native-policy");
 
     assert_eq!(
         observed["roots"],
@@ -698,11 +656,7 @@ fn native_policy_covers_preferences_popup_cleanup_explicit_close_and_disconnect(
 
 #[test]
 fn linux_native_button_state_is_not_a_requested_flag_mirror_and_close_policy_still_vetoes() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["linux-state"],
-    ))
-    .unwrap();
+    let observed = observe("linux-state");
 
     let disabled = json!({ "maximizable": false, "minimizable": false, "closable": false });
     assert_eq!(observed["initial"], disabled);
@@ -732,12 +686,8 @@ fn linux_native_button_state_is_not_a_requested_flag_mirror_and_close_policy_sti
 
 #[test]
 fn linux_focusable_is_applied_before_show_without_an_irreversible_constructor_flag() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["linux-focus"],
-    ))
-    .unwrap();
-    assert_eq!(observed, json!({
+    let observed = observe("linux-focus");
+    assert_eq!(*observed, json!({
         "configured": { "constructor": true, "setterCalls": [{ "method": "setFocusable", "value": false }], "focused": false },
         "blocked": false, "setterDidNotFocus": true, "enabled": true, "disabled": false,
     }));
@@ -745,12 +695,8 @@ fn linux_focusable_is_applied_before_show_without_an_irreversible_constructor_fl
 
 #[test]
 fn macos_center_uses_current_work_area_and_focus_activates_app_before_window() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["macos-center-focus"],
-    ))
-    .unwrap();
-    assert_eq!(observed, json!({
+    let observed = observe("macos-center-focus");
+    assert_eq!(*observed, json!({
         "builder": { "x": 2240, "y": 140, "width": 640, "height": 400, "scale": 2 },
         "centered": { "x": 2320, "y": 170, "width": 480, "height": 340, "scale": 2 },
         "focus": [{ "app": { "steal": true } }, "window"], "nativeCenters": 1,
@@ -762,11 +708,7 @@ fn macos_center_uses_current_work_area_and_focus_activates_app_before_window() {
 
 #[test]
 fn navigation_acknowledges_before_load_and_native_fullscreen_waits_for_real_events() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["lifecycle"],
-    ))
-    .unwrap();
+    let observed = observe("lifecycle");
 
     assert_eq!(
         observed["initialBounds"],
@@ -797,11 +739,7 @@ fn navigation_acknowledges_before_load_and_native_fullscreen_waits_for_real_even
 
 #[test]
 fn macos_restore_waits_for_native_completion_before_hide() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["restore"],
-    ))
-    .unwrap();
+    let observed = observe("restore");
 
     assert_eq!(
         observed["beforeEvent"],
@@ -816,11 +754,7 @@ fn macos_restore_waits_for_native_completion_before_hide() {
 
 #[test]
 fn webview_tag_guests_are_registered_adopted_and_cleaned_up() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-layout.mjs"),
-        &["guest-webview"],
-    ))
-    .unwrap();
+    let observed = observe("guest-webview");
 
     assert_eq!(observed["disabled"], false, "webviewTag: false must reach the window");
     assert_eq!(observed["defaults"], true, "the runtime enables <webview> by default");

@@ -12,6 +12,8 @@ import { createRuntime } from './runtime-modules.mjs'
 const require = createRequire(new URL('../../assets/main.cjs', import.meta.url))
 const electronDirectory = fileURLToPath(new URL('../../assets/', import.meta.url))
 const root = path.join(electronDirectory, 'virtual-webview-policy')
+
+async function run(scenarioName) {
 const generatedPreloads = new Map()
 let nextDirectory = 0
 // Keep production's generated preloads in memory; only the real source assets are read from disk.
@@ -688,9 +690,18 @@ try {
     for (const listener of contents.listeners('destroyed')) lifecycleDestroyedListeners.add(listener)
   }
   const scenarios = { navigation, preload, permissions, clipboard, sessions, guest, lifecycle, 'managed-guest': managedGuest }
-  const scenario = scenarios[process.argv[2]]
-  if (typeof scenario !== 'function') throw new Error(`unknown webview scenario: ${process.argv[2]}`)
-  console.log(JSON.stringify(await scenario()))
+  const scenario = scenarios[scenarioName]
+  if (typeof scenario !== 'function') throw new Error(`unknown webview scenario: ${scenarioName}`)
+  return await scenario()
 } finally {
   app.emit('will-quit')
+}
+}
+
+if (process.argv[2] === '--batch') {
+  const out = {}
+  for (const name of process.argv.slice(3)) out[name] = await run(name)
+  console.log(JSON.stringify(out))
+} else {
+  console.log(JSON.stringify(await run(process.argv[2])))
 }

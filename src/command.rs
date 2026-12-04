@@ -90,9 +90,9 @@ impl Command {
     let (route, mut chunks, mut failure) = CommandRoute::new(max_output_bytes);
     electron.register_command(task_id.clone(), route)?;
     let mut guard = CommandGuard { electron: Arc::clone(&electron), task_id: task_id.clone(), cancel: true };
-    let response = electron.call_with_timeout(Execute {
-      task_id, script, timeout_ms, max_output_bytes, stream,
-    }, timeout.map(|timeout| timeout + RESPONSE_GRACE));
+    let response = electron.call_with_timeout_and_task(Execute {
+      task_id: task_id.clone(), script, timeout_ms, max_output_bytes, stream,
+    }, timeout.map(|timeout| timeout + RESPONSE_GRACE), Some(task_id));
     tokio::pin!(response);
     let mut captured = CapturedOutput::default();
     let mut failure_open = true;
@@ -118,10 +118,11 @@ impl Command {
     // The reader routes every preceding output notification before waking RPC.
     if let Ok(error) = failure.try_recv() { return Err(error); }
     while let Ok(chunk) = chunks.try_recv() { captured.deliver(chunk, &mut on_output)?; }
-    let output = wire.decode(max_output_bytes)?;
-    if stream && (captured.stdout != output.stdout || captured.stderr != output.stderr) {
-      return Err(protocol_error("streamed stdout/stderr do not match the final command output"));
-    }
+    let output = if stream {
+      wire.into_streamed_output(captured, max_output_bytes)?
+    } else {
+      wire.decode(max_output_bytes)?
+    };
     guard.cancel = false;
     Ok(output)
   }
@@ -180,7 +181,7 @@ impl Drop for CommandGuard {
     if self.cancel {
       if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let electron = Arc::clone(&self.electron);
-        let request = Cancel { task_id: self.task_id.clone() };
+        let request = Cancel { task_id: std::mem::take(&mut self.task_id) };
         runtime.spawn(async move { let _ = electron.call(request).await; });
       }
     }
@@ -188,28 +189,56 @@ impl Drop for CommandGuard {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WireOutput {
   code: i32,
-  stdout: String,
-  stderr: String,
+  #[serde(default)]
+  stdout: Option<String>,
+  #[serde(default)]
+  stderr: Option<String>,
+  #[serde(default)]
+  stdout_bytes: Option<usize>,
+  #[serde(default)]
+  stderr_bytes: Option<usize>,
 }
 
 impl WireOutput {
-  fn decode(self, limit: usize) -> Result<Output, Error> {
+  fn exit_status(code: i32) -> Result<ExitStatus, Error> {
     #[cfg(unix)]
-    let status = {
+    {
       use std::os::unix::process::ExitStatusExt;
-      if !(0..=255).contains(&self.code) { return Err(protocol_error("command exit code must be between 0 and 255")); }
-      ExitStatus::from_raw(self.code << 8)
-    };
+      if !(0..=255).contains(&code) {
+        return Err(protocol_error("command exit code must be between 0 and 255"));
+      }
+      Ok(ExitStatus::from_raw(code << 8))
+    }
     #[cfg(windows)]
-    let status = {
+    {
       use std::os::windows::process::ExitStatusExt;
-      ExitStatus::from_raw(self.code as u32)
-    };
-    let stdout = decode_bytes(&self.stdout, limit)?;
-    let stderr = decode_bytes(&self.stderr, limit - stdout.len())?;
+      Ok(ExitStatus::from_raw(code as u32))
+    }
+  }
+
+  fn decode(self, limit: usize) -> Result<Output, Error> {
+    let status = Self::exit_status(self.code)?;
+    let stdout = decode_bytes(self.stdout.as_deref().ok_or_else(|| protocol_error("command output missing stdout"))?, limit)?;
+    let stderr = decode_bytes(self.stderr.as_deref().ok_or_else(|| protocol_error("command output missing stderr"))?, limit.saturating_sub(stdout.len()))?;
     Ok(Output { status, stdout, stderr })
+  }
+
+  fn into_streamed_output(self, captured: CapturedOutput, limit: usize) -> Result<Output, Error> {
+    let status = Self::exit_status(self.code)?;
+    if let (Some(stdout_bytes), Some(stderr_bytes)) = (self.stdout_bytes, self.stderr_bytes) {
+      if captured.stdout.len() != stdout_bytes || captured.stderr.len() != stderr_bytes {
+        return Err(protocol_error("streamed stdout/stderr do not match the final command output"));
+      }
+      return Ok(Output { status, stdout: captured.stdout, stderr: captured.stderr });
+    }
+    let decoded = self.decode(limit)?;
+    if captured.stdout != decoded.stdout || captured.stderr != decoded.stderr {
+      return Err(protocol_error("streamed stdout/stderr do not match the final command output"));
+    }
+    Ok(decoded)
   }
 }
 
@@ -247,7 +276,7 @@ impl CommandRoute {
         .map_err(|error| Error::with_source("invalid command.output notification", error))?;
       for wire in batch.chunks {
         let data = decode_bytes(&wire.data, self.remaining)?;
-        self.remaining -= data.len();
+        self.remaining = self.remaining.saturating_sub(data.len());
         self.sender.try_send(CommandChunk { sequence: wire.sequence, stream: wire.stream, data })
           .map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => protocol_error("command output queue overflow"),

@@ -87,12 +87,19 @@ async function checks() {
   const chunksFor = taskId => events.filter(entry => entry.event === 'command.output' && entry.params.taskId === taskId).flatMap(entry => entry.params.chunks)
   const start = (script, overrides = {}) => {
     const taskId = `command-check-${++nextId}`
+    const isStream = overrides.stream === true
     const promise = deadline(service.execute({ taskId, script, maxOutputBytes: 256 * 1024, stream: false, ...overrides }), taskId).then(result => {
       completed.add(taskId)
-      assert.deepEqual(Object.keys(result).sort(), ['code', 'stderr', 'stdout'], `${taskId}: output-only wire contract`)
       assert.ok(Number.isInteger(result.code), `${taskId}: integer exit code`)
-      bytes(result.stdout, 'stdout')
-      bytes(result.stderr, 'stderr')
+      if (isStream) {
+        assert.deepEqual(Object.keys(result).sort(), ['code', 'stderrBytes', 'stdoutBytes'], `${taskId}: streamed wire contract`)
+        assert.ok(Number.isInteger(result.stdoutBytes) && result.stdoutBytes >= 0)
+        assert.ok(Number.isInteger(result.stderrBytes) && result.stderrBytes >= 0)
+      } else {
+        assert.deepEqual(Object.keys(result).sort(), ['code', 'stderr', 'stdout'], `${taskId}: output-only wire contract`)
+        bytes(result.stdout, 'stdout')
+        bytes(result.stderr, 'stderr')
+      }
       return result
     })
     promise.catch(() => {})
@@ -105,19 +112,23 @@ async function checks() {
     const chunks = chunksFor(taskId)
     assert.deepEqual(chunks.map(chunk => chunk.sequence), chunks.map((_, index) => index), 'contiguous per-task sequences')
     for (const chunk of chunks) assert.ok(['stdout', 'stderr'].includes(chunk.stream), 'valid stream')
-    for (const stream of ['stdout', 'stderr']) {
-      assert.deepEqual(Buffer.concat(chunks.filter(chunk => chunk.stream === stream).map(chunk => bytes(chunk.data, 'chunk'))), bytes(result[stream], stream), `${taskId}: streamed ${stream} reconstructs final bytes`)
-    }
+    const stdout = Buffer.concat(chunks.filter(chunk => chunk.stream === 'stdout').map(chunk => bytes(chunk.data, 'chunk')))
+    const stderr = Buffer.concat(chunks.filter(chunk => chunk.stream === 'stderr').map(chunk => bytes(chunk.data, 'chunk')))
+    assert.equal(stdout.length, result.stdoutBytes, `${taskId}: streamed stdout byte count`)
+    assert.equal(stderr.length, result.stderrBytes, `${taskId}: streamed stderr byte count`)
+    return { stdout, stderr }
   }
   try {
-    for (const [name, script] of [
+    const basicCases = [
       ['text and return', `console.log('hello'); console.error('error text'); return { ok: true };`],
       ['console formatting', `console.log('%s %d %j', 'value', 12, { a: 1 }); console.dir({ list: [1, 'two'], nested: { yes: true } }); console.warn('warn', null, undefined, { value: 3 }); return null;`],
       ['no newline', `process.stdout.write('left'); process.stdout.write('right', 'utf8'); process.stderr.write('err');`],
       ['raw bytes', `process.stdout.write(Buffer.from([0, 255, 128, 195, 40, 10])); process.stderr.write(new Uint8Array([254, 0, 129, 13])); process.stdout.write('ff00', 'hex');`],
       ['await and signal', `await new Promise(resolve => setTimeout(resolve, 10)); console.log(signal.aborted); return 'not stdout';`],
-    ]) {
-      const expected = await reference(script)
+    ]
+    const basicExpected = await Promise.all(basicCases.map(([, script]) => reference(script)))
+    for (const [index, [name, script]] of basicCases.entries()) {
+      const expected = basicExpected[index]
       const { taskId, promise } = start(script)
       const actual = await promise
       assert.equal(actual.code, expected.code, `${name}: exit code`)
@@ -150,29 +161,37 @@ async function checks() {
     for (const maxOutputBytes of [0, -1, 0.5, Infinity, 268435457, '25']) await assert.rejects(start('', { maxOutputBytes }).promise, /invalid command maxOutputBytes/)
     await assert.rejects(start('', { stream: 'true' }).promise, /invalid command.execute parameters/)
 
-    for (const returned of [`(() => { const value = {}; value.self = value; return value })()`, `1n`, `({ nested: 1n })`, `({ toJSON() { throw new Error('return must not be serialized') } })`]) {
-      const script = `process.stdout.write('written stdout'); process.stderr.write('written stderr'); return ${returned};`
-      const expected = await reference(script)
+    const nonJsonScripts = [
+      `(() => { const value = {}; value.self = value; return value })()`,
+      `1n`,
+      `({ nested: 1n })`,
+      `({ toJSON() { throw new Error('return must not be serialized') } })`,
+    ].map(returned => `process.stdout.write('written stdout'); process.stderr.write('written stderr'); return ${returned};`)
+    const nonJsonExpected = await Promise.all(nonJsonScripts.map(reference))
+    for (const [index, script] of nonJsonScripts.entries()) {
+      const expected = nonJsonExpected[index]
       const job = start(script, { stream: true })
       const actual = await job.promise
       assert.equal(actual.code, 0, 'non-JSON return is ignored')
-      assert.deepEqual(bytes(actual.stdout, 'stdout'), expected.stdout)
-      assert.deepEqual(bytes(actual.stderr, 'stderr'), expected.stderr)
-      streamed(job.taskId, actual)
+      const out = streamed(job.taskId, actual)
+      assert.deepEqual(out.stdout, expected.stdout)
+      assert.deepEqual(out.stderr, expected.stderr)
     }
     const identity = await start(`const { isMainThread, threadId } = require('node:worker_threads'); console.log(JSON.stringify({ pid: process.pid, isMainThread, threadId }));`).promise
     assert.deepEqual(JSON.parse(bytes(identity.stdout, 'stdout')), { pid: process.pid, isMainThread: true, threadId: 0 }, 'run executes on the existing main thread')
 
-    for (const value of [-1, 7, 255, 256, 257]) {
-      for (const action of [`process.exitCode = ${value}`, `process.exit(${value})`]) {
-        const script = `await new Promise(resolve => process.stdout.write('exit-boundary', resolve)); ${action}; return null;`
-        const expected = await reference(script)
-        const actual = await start(script).promise
-        assert.equal(actual.code, expected.code, action)
-        assert.deepEqual(bytes(actual.stdout, 'stdout'), expected.stdout)
-        assert.deepEqual(bytes(actual.stderr, 'stderr'), expected.stderr)
-        assert.equal(process.exitCode, saved.exitCode, 'host exitCode is unchanged')
-      }
+    const exitCases = [-1, 7, 255, 256, 257].flatMap(value => [
+      [`process.exitCode = ${value}`, `await new Promise(resolve => process.stdout.write('exit-boundary', resolve)); process.exitCode = ${value}; return null;`],
+      [`process.exit(${value})`, `await new Promise(resolve => process.stdout.write('exit-boundary', resolve)); process.exit(${value}); return null;`],
+    ])
+    const exitExpected = await Promise.all(exitCases.map(([, script]) => reference(script)))
+    for (const [index, [action, script]] of exitCases.entries()) {
+      const expected = exitExpected[index]
+      const actual = await start(script).promise
+      assert.equal(actual.code, expected.code, action)
+      assert.deepEqual(bytes(actual.stdout, 'stdout'), expected.stdout)
+      assert.deepEqual(bytes(actual.stderr, 'stderr'), expected.stderr)
+      assert.equal(process.exitCode, saved.exitCode, 'host exitCode is unchanged')
     }
     for (const specifier of ['process', 'node:process']) {
       const actual = await start(`const native = require(${JSON.stringify(specifier)}); native.exitCode = 17; await new Promise(resolve => setTimeout(resolve, 10)); native.exit(); console.log('must not run');`).promise
@@ -204,9 +223,9 @@ async function checks() {
     assert.equal(finished, false, 'first chunk arrives before completion')
     const liveResult = await live.promise
     assert.equal(liveResult.code, 0)
-    assert.deepEqual(bytes(liveResult.stdout, 'stdout'), Buffer.from([0, 255, 195, 116, 97, 105, 108]))
-    assert.deepEqual(bytes(liveResult.stderr, 'stderr'), Buffer.from([128, 10]))
-    streamed(live.taskId, liveResult)
+    const liveOut = streamed(live.taskId, liveResult)
+    assert.deepEqual(liveOut.stdout, Buffer.from([0, 255, 195, 116, 97, 105, 108]))
+    assert.deepEqual(liveOut.stderr, Buffer.from([128, 10]))
 
     const concurrent = Array.from({ length: 4 }, (_, index) => {
       const token = `job-${index}`
@@ -218,14 +237,15 @@ async function checks() {
     const results = await deadline(Promise.all(concurrent.map(job => job.promise)), 'concurrent jobs')
     for (const [index, job] of concurrent.entries()) {
       assert.equal(results[index].code, 0)
-      assert.equal(bytes(results[index].stdout, 'stdout').toString(), Array.from({ length: 4 }, (_, i) => `${job.token}:${i}\n`).join(''))
-      assert.equal(bytes(results[index].stderr, 'stderr').toString(), Array.from({ length: 4 }, (_, i) => `${job.token}-err:${i}\n`).join(''))
-      streamed(job.taskId, results[index])
+      const out = streamed(job.taskId, results[index])
+      assert.equal(out.stdout.toString(), Array.from({ length: 4 }, (_, i) => `${job.token}:${i}\n`).join(''))
+      assert.equal(out.stderr.toString(), Array.from({ length: 4 }, (_, i) => `${job.token}-err:${i}\n`).join(''))
     }
     const detached = start(`console.log('body done'); setTimeout(() => console.log('detached timeout'), 20); setImmediate(() => console.error('detached immediate')); setInterval(() => console.log('detached interval'), 20); return 'done';`, { stream: true })
     const detachedResult = await detached.promise
-    assert.equal(bytes(detachedResult.stdout, 'stdout').toString(), 'body done\n')
-    assert.equal(bytes(detachedResult.stderr, 'stderr').length, 0)
+    const detachedOut = streamed(detached.taskId, detachedResult)
+    assert.equal(detachedOut.stdout.toString(), 'body done\n')
+    assert.equal(detachedOut.stderr.length, 0)
     const eventCount = events.length
     await sleep(60)
     assert.equal(events.length, eventCount, 'body completion clears detached timers and leaves no late output')
@@ -235,8 +255,8 @@ async function checks() {
     assert.equal(service.cancel({ taskId: cancel.taskId }), null)
     const cancelled = await cancel.promise
     assert.equal(cancelled.code, 130)
-    assert.equal(bytes(cancelled.stdout, 'stdout').toString(), 'cancel-ready\n')
-    streamed(cancel.taskId, cancelled)
+    const cancelledOut = streamed(cancel.taskId, cancelled)
+    assert.equal(cancelledOut.stdout.toString(), 'cancel-ready\n')
     assert.equal(service.cancel({ taskId: 'already-finished' }), null)
     assert.equal(bytes((await start(`console.log('still usable');`).promise).stdout, 'stdout').toString(), 'still usable\n')
     for (const stream of ['stdout', 'stderr']) {

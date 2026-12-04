@@ -26,8 +26,8 @@ const synchronousMethods = new Set([
  * - 为策略提供同步 request / respond 通道
  *
  * 之所以能从 runtime 抽出来：它只依赖 IPC 与命令表类型，不认识 electron。
- * 这正是 internal.cjs 里 synchronousMethods 白名单彻底消失的地方 ——
- * 能否阻塞不再靠名单，而靠"同步栈上出现了 Promise"这一事实。
+ * 同步策略回调期间只放行 synchronousMethods 白名单内且不返回 Promise 的方法，
+ * 防止重入 Chromium 导致死锁。
  */
 export class Transport {
   /** 由组合根在命令构建完成后注入，避免 transport ↔ commands 的初始化顺序耦合。 */
@@ -70,19 +70,20 @@ export class Transport {
     return this.ipc.request<T>(event, params, timeout)
   }
 
+  private reply(notification: boolean | undefined, payload: Record<string, unknown>): void {
+    if (notification !== true) this.ipc.send(payload)
+  }
+
+  private fail(id: number, method: string, notification: boolean | undefined, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(method, message)
+    this.reply(notification, { id, error: message })
+  }
+
   private receive(request: IPCRequestPayload, synchronous: boolean): void {
     const { id, method, notification } = request
     const params = request.params ?? {}
     if (!Number.isSafeInteger(id)) return
-
-    const reply = (payload: Record<string, unknown>): void => {
-      if (notification !== true) this.ipc.send(payload)
-    }
-    const fail = (error: unknown): void => {
-      const message = error instanceof Error ? error.message : String(error)
-      console.error(method, message)
-      reply({ id, error: message })
-    }
 
     try {
       if (synchronous && !synchronousMethods.has(method)) throw new Error(`${method} requires the native policy callback to return first`)
@@ -93,12 +94,15 @@ export class Transport {
         // 原生策略回调期间 Chromium 停在同步栈上，renderer/CDP 的 Promise 不可能完成。
         // 命令已经执行（副作用已生效），这里只保证不把主线程挂死。
         if (synchronous) throw new Error(`${method} requires the native policy callback to return first`)
-        result.then((value) => reply({ id, result: value ?? null }), fail)
+        result.then(
+          (value) => this.reply(notification, { id, result: value ?? null }),
+          (error) => this.fail(id, method, notification, error),
+        )
         return
       }
-      reply({ id, result: result ?? null })
+      this.reply(notification, { id, result: result ?? null })
     } catch (error) {
-      fail(error)
+      this.fail(id, method, notification, error)
     }
   }
 }

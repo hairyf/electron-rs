@@ -6,10 +6,16 @@ import type { Webview } from './webview'
 import type { Transport } from '../socket/transport'
 
 type Lease = { owner: Webview; partition: string; frame: WebContents['mainFrame']; attached: boolean; guest?: WebContents }
+type HostEndpoint = { origin: string; hostname: string; port: string }
+
+const NETWORK_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:'])
+const INTERNAL_PROTOCOLS = new Set(['about:', 'data:', 'blob:'])
+const APP_HOSTNAMES = new Set(['ipc.localhost', 'tauri.localhost'])
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 export class BrowserGuests {
   private readonly partitions = new Map<string, string>()
-  private readonly hosts = new Map<Webview, string>()
+  private readonly hosts = new Map<Webview, HostEndpoint>()
   private readonly leases = new Map<string, Lease>()
 
   constructor(private readonly transport: Transport) {}
@@ -36,9 +42,9 @@ export class BrowserGuests {
         let allowed = false
         try {
           const url = new URL(details.url)
-          allowed = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
+          allowed = NETWORK_PROTOCOLS.has(url.protocol)
             ? !url.username && !url.password && !this.applicationHost(url)
-            : ['about:', 'data:', 'blob:'].includes(url.protocol)
+            : INTERNAL_PROTOCOLS.has(url.protocol)
         } catch {}
         callback({ cancel: !allowed })
       })
@@ -50,7 +56,11 @@ export class BrowserGuests {
   }
 
   async releaseAll(owner: Webview): Promise<void> {
-    await Promise.all([...this.leases].filter(([, lease]) => lease.owner === owner).map(([id]) => this.close(id)))
+    const tasks: Promise<void>[] = []
+    for (const [id, lease] of this.leases) {
+      if (lease.owner === owner) tasks.push(this.close(id))
+    }
+    await Promise.all(tasks)
   }
 
   async release(owner: Webview, id: unknown): Promise<void> {
@@ -74,24 +84,35 @@ export class BrowserGuests {
   }
 
   private applicationHost(url: URL): boolean {
-    if (['ipc.localhost', 'tauri.localhost'].includes(url.hostname)) return true
-    return [...this.hosts.keys()].some(owner => {
-      const host = new URL(owner.trustedOrigin)
-      return url.port === host.port && (url.hostname === host.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-    })
+    if (APP_HOSTNAMES.has(url.hostname)) return true
+    const isLoopback = LOOPBACK_HOSTNAMES.has(url.hostname)
+    for (const [owner, cached] of this.hosts) {
+      let endpoint = cached
+      if (owner.trustedOrigin !== cached.origin) {
+        const parsed = new URL(owner.trustedOrigin)
+        endpoint = { origin: owner.trustedOrigin, hostname: parsed.hostname, port: parsed.port }
+        this.hosts.set(owner, endpoint)
+      }
+      if (url.port === endpoint.port && (url.hostname === endpoint.hostname || isLoopback)) return true
+    }
+    return false
   }
 
-  private navigation(value: string): boolean {
+  private allowedNavigationHref(value: string): string | undefined {
     try {
       const url = new URL(value)
-      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !this.applicationHost(url)
-    } catch { return false }
+      if ((url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password && !this.applicationHost(url)) {
+        return url.href
+      }
+    } catch {}
+    return undefined
   }
 
   bind(owner: Webview): void {
     const origin = owner.trustedOrigin
     if (origin === 'null') throw new Error('browser guest: host requires a document origin')
-    this.hosts.set(owner, origin)
+    const parsed = new URL(origin)
+    this.hosts.set(owner, { origin, hostname: parsed.hostname, port: parsed.port })
     const contents = owner.contents
     const attachments = new Map<number, string>()
     const releaseAll = () => {
@@ -131,14 +152,15 @@ export class BrowserGuests {
         if (this.leases.get(attachedId) !== attached || guest.getURL() !== 'about:blank#' + attachedId) { void this.close(attachedId).catch(error => console.error('browser guest cleanup failed', error)) }
       })
       guest.setWindowOpenHandler(({ url, postBody }) => {
-        const lease = attachedId ? this.leases.get(attachedId) : undefined
-        if (lease?.guest === guest && !contents.isDestroyed() && lease.frame === contents.mainFrame && documentOrigin(contents.getURL()) === owner.trustedOrigin && postBody === undefined && this.navigation(url)) {
-          this.transport.send('browser.openRequested', { webviewId: owner.id, lease: attachedId, url: new URL(url).href })
+        const lease = this.leases.get(attachedId)
+        const href = postBody === undefined ? this.allowedNavigationHref(url) : undefined
+        if (href && lease?.guest === guest && !contents.isDestroyed() && lease.frame === contents.mainFrame && documentOrigin(contents.getURL()) === owner.trustedOrigin) {
+          this.transport.send('browser.openRequested', { webviewId: owner.id, lease: attachedId, url: href })
         }
         return { action: 'deny' }
       })
-      guest.on('will-frame-navigate', event => { if (!this.navigation(event.url)) event.preventDefault() })
-      guest.on('will-redirect', (event, url) => { if (!this.navigation(url)) event.preventDefault() })
+      guest.on('will-frame-navigate', event => { if (!this.allowedNavigationHref(event.url)) event.preventDefault() })
+      guest.on('will-redirect', (event, url) => { if (!this.allowedNavigationHref(url)) event.preventDefault() })
       guest.on('will-attach-webview', event => event.preventDefault())
       guest.on('login', (event, _details, _authInfo, callback) => { event.preventDefault(); callback() })
     })

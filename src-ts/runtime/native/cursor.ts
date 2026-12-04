@@ -8,9 +8,13 @@ export function cursorCss(state: Readonly<CursorState> | undefined): string | un
 }
 
 export function applyCursor(contents: WebContents, state: Readonly<CursorState> | undefined): Promise<void> {
-  const current = states.get(contents) ?? { pending: Promise.resolve() }
-  states.set(contents, current)
   const value = cursorCss(state)
+  let current = states.get(contents)
+  if (!current) {
+    if (!value) return Promise.resolve()
+    current = { pending: Promise.resolve() }
+    states.set(contents, current)
+  }
   const pending = current.pending.then(async () => {
     if (contents.isDestroyed()) return
     if (current.key) {
@@ -23,8 +27,4 @@ export function applyCursor(contents: WebContents, state: Readonly<CursorState> 
   // A page may not have committed yet; its owner replays on dom-ready.
   current.pending = pending.catch(() => {})
   return pending
-}
-
-export function clearCursor(contents: WebContents): Promise<void> {
-  return applyCursor(contents, undefined)
 }

@@ -24,7 +24,3 @@ export async function readContentsTheme(contents: WebContents | undefined, fallb
     ? Boolean(await contents.mainFrame.executeJavaScript("matchMedia('(prefers-color-scheme: dark)').matches"))
     : fallbackDark
 }
-
-export function holdsDebugger(contents: WebContents): boolean {
-  return debuggers.has(contents)
-}

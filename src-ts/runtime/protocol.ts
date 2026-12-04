@@ -1,5 +1,5 @@
 import { net, protocol } from 'electron'
-import { registerStandardSchemes } from './origin'
+import { registerStandardSchemes, SCHEME_PATTERN } from './origin'
 import { AuthenticatedHosts } from './authenticated-host'
 import type { Protocol, Session } from 'electron'
 import type { Transport } from '../socket/transport'
@@ -54,12 +54,23 @@ export class Protocols {
   /** 必须在 app.whenReady() 之前调用；schemes 来自 --tauri-schemes。 */
   static registerPrivileged(schemes: string[]): void {
     registerStandardSchemes(schemes)
-    protocol.registerSchemesAsPrivileged(schemes.filter((scheme, i, all) => /^[a-z][a-z0-9+.-]*$/.test(scheme) && all.indexOf(scheme) === i).map((scheme) => ({ scheme, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } })))
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const scheme of schemes) {
+      if (SCHEME_PATTERN.test(scheme) && !seen.has(scheme)) {
+        seen.add(scheme)
+        unique.push(scheme)
+      }
+    }
+    protocol.registerSchemesAsPrivileged(unique.map((scheme) => ({
+      scheme,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+    })))
   }
 
   /** protocol.register：幂等，且要把已存在的自定义 session 一起补齐。 */
   register(scheme: string): void {
-    if (this.disposed || this.registered.has(scheme) || !/^[a-z][a-z0-9+.-]*$/.test(scheme)) return
+    if (this.disposed || this.registered.has(scheme) || !SCHEME_PATTERN.test(scheme)) return
     this.registered.add(scheme)
     for (const session of this.sessions) session.protocol.handle(scheme, (request) => this.dispatch(scheme, request))
     protocol.handle(scheme, (request) => this.dispatch(scheme, request))
@@ -68,7 +79,32 @@ export class Protocols {
 
   /** Authenticated IPC fetch: unlike session protocol handlers, this has a trusted webview identity. */
   fetchIpc(request: Request, webviewId: number, documentGeneration?: number): Promise<Response> {
-    return this.dispatch('ipc', request, `ipc://localhost${new URL(request.url).pathname}${new URL(request.url).search}`, webviewId, documentGeneration)
+    const parsed = new URL(request.url)
+    return this.dispatch('ipc', request, `ipc://localhost${parsed.pathname}${parsed.search}`, webviewId, documentGeneration)
+  }
+
+  /** Fast-path for `tauri-ipc-fetch`: avoids constructing Request/Response and double buffer copies. */
+  async fetchIpcRaw(
+    input: { url: URL; method: string; headers?: HeadersInit; body: Uint8Array; origin: string },
+    webviewId: number,
+    documentGeneration?: number,
+  ): Promise<{ status: number; headers: [string, string][]; body: Uint8Array }> {
+    if (this.disposed) return { status: 499, headers: [], body: new Uint8Array(0) }
+    const headers: Record<string, string> = {}
+    if (input.headers) {
+      new Headers(input.headers).forEach((value, key) => { headers[key] = value })
+    }
+    headers.origin = input.origin
+    const body = Buffer.from(input.body.buffer, input.body.byteOffset, input.body.byteLength).toString('base64')
+    const uri = `ipc://localhost${input.url.pathname}${input.url.search}`
+    const result = await this.sendRequest('ipc', uri, input.method, headers, body, webviewId, documentGeneration)
+    const status = result.status ?? 200
+    const responseHeaders = new Headers(result.headers ?? {})
+    if (status === 204 || status === 205) { responseHeaders.delete('content-length'); responseHeaders.delete('transfer-encoding') }
+    const responseBody = isEmptyBody(input.method, status)
+      ? new Uint8Array(0)
+      : Buffer.from(result.body ?? '', 'base64')
+    return { status, headers: [...responseHeaders], body: responseBody }
   }
 
   /** protocol.respond */
@@ -94,6 +130,22 @@ export class Protocols {
     for (const resolve of this.pending.values()) resolve({ status: 499 })
     this.pending.clear()
     this.registered.clear()
+    this.sessions.clear()
+  }
+
+  private sendRequest(
+    scheme: string,
+    uri: string,
+    method: string,
+    headers: Record<string, string>,
+    body: string,
+    webviewId?: number,
+    documentGeneration?: number,
+  ): Promise<ProtocolResponse> {
+    const id = this.nextRequest++
+    const reply = new Promise<ProtocolResponse>((resolve) => this.pending.set(id, resolve))
+    this.host.transport.send('protocol.request', { id, scheme, webviewId, documentGeneration, uri, method, headers, body })
+    return reply
   }
 
   /**
@@ -102,16 +154,13 @@ export class Protocols {
    */
   private async dispatch(scheme: string, request: Request, uri = request.url, webviewId?: number, documentGeneration?: number): Promise<Response> {
     if (this.disposed || (scheme === 'ipc' && webviewId === undefined)) return Response.error()
-    const id = this.nextRequest++
     const body = Buffer.from(await request.arrayBuffer()).toString('base64')
     if (this.disposed) return Response.error()
     const headers: Record<string, string> = {}
     request.headers.forEach((value, key) => { headers[key] = value })
     const initiator = (request as Request & { initiatorOrigin?: string }).initiatorOrigin
     if (typeof initiator === 'string') headers.origin = initiator
-    const reply = new Promise<ProtocolResponse>((resolve) => this.pending.set(id, resolve))
-    this.host.transport.send('protocol.request', { id, scheme, webviewId, documentGeneration, uri, method: request.method, headers, body })
-    const result = await reply
+    const result = await this.sendRequest(scheme, uri, request.method, headers, body, webviewId, documentGeneration)
     const status = result.status ?? 200
     const responseHeaders = new Headers(result.headers ?? {})
     if (status === 204 || status === 205) { responseHeaders.delete('content-length'); responseHeaders.delete('transfer-encoding') }
@@ -132,14 +181,15 @@ export class Protocols {
         if (authenticated) return authenticated
       }
       const url = new URL(request.url)
-      const match = /^([a-z][a-z0-9+.-]*)\.localhost$/.exec(url.hostname)
-      if (url.port || !match || !this.registered.has(match[1])) return fetch(request)
-      return this.dispatch(match[1], request, `${match[1]}://localhost${url.pathname}${url.search}`)
+      if (url.port || !url.hostname.endsWith('.localhost')) return fetch(request)
+      const scheme = url.hostname.slice(0, -'.localhost'.length)
+      if (!SCHEME_PATTERN.test(scheme) || !this.registered.has(scheme)) return fetch(request)
+      return this.dispatch(scheme, request, `${scheme}://localhost${url.pathname}${url.search}`)
     })
   }
 }
 
 /** HTTP 语义：HEAD 与 204/205/304 不返回 body。 */
 export function isEmptyBody(method: string, status: number): boolean {
-  return method.toUpperCase() === 'HEAD' || [204, 205, 304].includes(status)
+  return method.toUpperCase() === 'HEAD' || status === 204 || status === 205 || status === 304
 }

@@ -1,15 +1,19 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
 
 const CSP: &str = "default-src 'none'; frame-src http://isolation-test.localhost";
 
-fn observe(scenario: &str) -> Value {
-  serde_json::from_str(&support::node(
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/protocol.mjs"),
-    &[scenario],
-  )).expect("protocol observations")
+fn observe(scenario: &str) -> &'static Value {
+  static BATCH: OnceLock<Value> = OnceLock::new();
+  let batch = BATCH.get_or_init(|| {
+    support::fixture_batch(
+      Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/protocol.mjs"),
+      &["http", "ipc", "bodies"],
+    )
+  });
+  &batch[scenario]
 }
 
 #[test]

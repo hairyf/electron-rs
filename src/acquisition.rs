@@ -91,13 +91,14 @@ impl DistributionTarget {
 
 /// Executable path inside an Electron distribution.
 pub fn executable() -> String {
-  if target_triple().contains("windows") {
-    "electron.exe".into()
-  } else if target_triple().contains("apple-darwin") {
-    "Electron.app/Contents/MacOS/Electron".into()
+  let triple = target_triple();
+  if triple.contains("windows") {
+    "electron.exe"
+  } else if triple.contains("apple-darwin") {
+    "Electron.app/Contents/MacOS/Electron"
   } else {
-    "electron".into()
-  }
+    "electron"
+  }.into()
 }
 
 /// Platform name used by Electron's release archives.
@@ -157,11 +158,18 @@ fn mach_arch(header: &[u8; 32]) -> io::Result<&'static str> {
 }
 
 fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> io::Result<()> {
-  let magic = read_at::<4>(file, 0, length)?;
+  if length < 4 {
+    return Err(invalid_header("truncated executable header"));
+  }
+  let head_len = length.min(64) as usize;
+  let mut head = [0u8; 64];
+  file.seek(SeekFrom::Start(0))?;
+  file.read_exact(&mut head[..head_len])?;
+  let magic = [head[0], head[1], head[2], head[3]];
   let actual = if magic[..2] == *b"MZ" {
     if target.platform != "win32" { return Err(invalid_header("PE executable requires Windows")); }
-    let dos = read_at::<64>(file, 0, length)?;
-    let offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if head_len < 64 { return Err(invalid_header("truncated executable header")); }
+    let offset = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as u64;
     if offset < 64 { return Err(invalid_header("invalid PE header offset")); }
     let pe = read_at::<26>(file, offset, length)?;
     if &pe[..4] != b"PE\0\0" { return Err(invalid_header("missing PE signature")); }
@@ -182,33 +190,38 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
     arch
   } else if magic == *b"\x7fELF" {
     if target.platform != "linux" { return Err(invalid_header("ELF executable requires Linux")); }
-    let header = read_at::<52>(file, 0, length)?;
-    let little = match header[5] {
+    if head_len < 52 { return Err(invalid_header("truncated executable header")); }
+    let little = match head[5] {
       1 => true,
       2 => false,
       _ => return Err(invalid_header("unsupported ELF byte order")),
     };
     let word = |low, high| if little { u16::from_le_bytes([low, high]) } else { u16::from_be_bytes([low, high]) };
-    if header[6] != 1 || !matches!(word(header[16], header[17]), 2 | 3) {
+    if head[6] != 1 || !matches!(word(head[16], head[17]), 2 | 3) {
       return Err(invalid_header("ELF image is not an executable"));
     }
-    let arch = match (header[4], word(header[18], header[19])) {
+    let arch = match (head[4], word(head[18], head[19])) {
       (2, 62) => "x64",
       (2, 183) => "arm64",
       (1, 40) => "armv7l",
       _ => return Err(invalid_header("unsupported or inconsistent ELF class and machine")),
     };
-    if header[4] == 2 { read_at::<64>(file, 0, length)?; }
+    if head[4] == 2 && head_len < 64 { return Err(invalid_header("truncated executable header")); }
     arch
   } else {
     if target.platform != "darwin" { return Err(invalid_header("unrecognized executable format for target OS")); }
     match magic {
-      [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] => mach_arch(&read_at::<32>(file, 0, length)?)?,
+      [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xcf] => {
+        if head_len < 32 { return Err(invalid_header("truncated executable header")); }
+        let mut header = [0u8; 32];
+        header.copy_from_slice(&head[..32]);
+        mach_arch(&header)?
+      }
       [0xca, 0xfe, 0xba, 0xbe] | [0xbe, 0xba, 0xfe, 0xca] | [0xca, 0xfe, 0xba, 0xbf] | [0xbf, 0xba, 0xfe, 0xca] => {
+        if head_len < 8 { return Err(invalid_header("truncated executable header")); }
         let little = magic[0] != 0xca;
         let wide = magic[3] == 0xbf || magic[0] == 0xbf;
-        let header = read_at::<8>(file, 0, length)?;
-        let count = number32([header[4], header[5], header[6], header[7]], little) as u64;
+        let count = number32([head[4], head[5], head[6], head[7]], little) as u64;
         let entry_size = if wide { 32 } else { 20 };
         if count == 0 || count > 64 || 8 + count * entry_size > length {
           return Err(invalid_header("invalid Mach-O universal architecture table"));
@@ -216,15 +229,20 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
         let mut compatible = false;
         for index in 0..count {
           let offset = 8 + index * entry_size;
-          let entry = read_at::<20>(file, offset, length)?;
-          let cpu = number32([entry[0], entry[1], entry[2], entry[3]], little);
-          let (start, size) = if wide {
+          let (cpu, start, size) = if wide {
             let entry = read_at::<32>(file, offset, length)?;
-            (number64([entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15]], little),
-             number64([entry[16], entry[17], entry[18], entry[19], entry[20], entry[21], entry[22], entry[23]], little))
+            (
+              number32([entry[0], entry[1], entry[2], entry[3]], little),
+              number64([entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15]], little),
+              number64([entry[16], entry[17], entry[18], entry[19], entry[20], entry[21], entry[22], entry[23]], little),
+            )
           } else {
-            (number32([entry[8], entry[9], entry[10], entry[11]], little) as u64,
-             number32([entry[12], entry[13], entry[14], entry[15]], little) as u64)
+            let entry = read_at::<20>(file, offset, length)?;
+            (
+              number32([entry[0], entry[1], entry[2], entry[3]], little),
+              number32([entry[8], entry[9], entry[10], entry[11]], little) as u64,
+              number32([entry[12], entry[13], entry[14], entry[15]], little) as u64,
+            )
           };
           if start < 8 + count * entry_size || size < 32 || start.checked_add(size).is_none_or(|end| end > length) {
             return Err(invalid_header("Mach-O universal slice is outside executable"));
@@ -343,15 +361,15 @@ pub(crate) fn unique_sibling(path: &Path, kind: &str) -> PathBuf {
   path.with_file_name(format!(".{}-{kind}-{}-{serial}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()))
 }
 
-/// 临时目录放在 output 的祖父目录：同一文件系统可原子 rename，
-/// 又不在 bundler 递归扫描的资源根（output 的父目录）之内。
+/// Place temporary directories under `output`'s grandparent so atomic rename
+/// stays on the same filesystem without sitting inside the bundler's resource root.
 pub(crate) fn temporary_sibling(output: &Path, kind: &str) -> PathBuf {
   let parent = output.parent().unwrap_or(output);
   let root = parent.parent().unwrap_or(parent);
   unique_sibling(&root.join(output.file_name().unwrap_or_default()), kind)
 }
 
-/// 建立空的临时目录；祖父目录可能尚未存在（首次构建）。
+/// Create an empty temporary directory, creating its grandparent if needed.
 pub(crate) fn stage_directory(output: &Path, kind: &str) -> Result<PathBuf, Error> {
   let stage = temporary_sibling(output, kind);
   if let Some(parent) = stage.parent() {
@@ -361,7 +379,7 @@ pub(crate) fn stage_directory(output: &Path, kind: &str) -> Result<PathBuf, Erro
   Ok(stage)
 }
 
-/// 清掉旧版本把临时目录放在扫描根里留下的残留：bundler 会把它们当资源打包。
+/// Remove legacy temporary directories left inside `output`'s parent by older builds.
 pub(crate) fn remove_legacy_temporaries(output: &Path) {
   let (Some(parent), Some(name)) = (output.parent(), output.file_name()) else { return };
   let prefix = format!(".{}-", name.to_string_lossy());
@@ -374,7 +392,7 @@ pub(crate) fn remove_legacy_temporaries(output: &Path) {
   }
 }
 
-/// 删除子树：先放开写权限，再对并发写入/权限残留造成的失败退避重试。
+/// Remove a directory tree, relaxing read-only permissions and retrying on transient errors.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
   let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
   match fs::symlink_metadata(path) {
@@ -386,12 +404,12 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
   let mut last = None;
   for attempt in 0..5_u32 {
     if attempt > 0 { std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt))); }
-    make_writable(path);
     match fs::remove_dir_all(path) {
       Ok(()) => return Ok(()),
       Err(error) if missing(&error) => return Ok(()),
       Err(error) => {
         let retry = matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::PermissionDenied);
+        if error.kind() == io::ErrorKind::PermissionDenied { make_writable(path); }
         last = Some(error);
         if !retry { break; }
       }
@@ -640,26 +658,28 @@ fn expected_digest(url: &str, name: &str) -> Result<String, Error> {
     .ok_or_else(|| format!("no SHA-256 for {name} in {url}").into())
 }
 
+fn is_sha256_hex(token: &str) -> bool {
+  token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn checksum(text: &str, name: &str) -> Option<String> {
   text.lines().find_map(|line| {
     let mut parts = line.split_whitespace();
     let digest = parts.next()?;
     let file = parts.next()?.trim_start_matches('*');
-    (file == name && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-      .then(|| digest.to_ascii_lowercase())
+    (file == name && is_sha256_hex(digest)).then(|| digest.to_ascii_lowercase())
   })
 }
 
 fn digest(path: &Path) -> Result<String, Error> {
-  let path_display = path.display().to_string();
-  let candidates: [(&str, &[&str]); 3] = if cfg!(windows) {
-    [("certutil", &["-hashfile", &path_display, "SHA256"]), ("sha256sum", &[&path_display]), ("openssl", &["dgst", "-sha256", &path_display])]
+  let candidates: [(&str, &[&str], &[&str]); 3] = if cfg!(windows) {
+    [("certutil", &["-hashfile"], &["SHA256"]), ("sha256sum", &[], &[]), ("openssl", &["dgst", "-sha256"], &[])]
   } else {
-    [("shasum", &["-a", "256", &path_display]), ("sha256sum", &[&path_display]), ("openssl", &["dgst", "-sha256", &path_display])]
+    [("shasum", &["-a", "256"], &[]), ("sha256sum", &[], &[]), ("openssl", &["dgst", "-sha256"], &[])]
   };
   let mut failure = None;
-  for (program, args) in candidates {
-    let output = match Command::new(program).args(args).output() {
+  for (program, before, after) in candidates {
+    let output = match Command::new(program).args(before).arg(path).args(after).output() {
       Ok(output) => output,
       Err(error) => { failure = Some(Error::with_source(format!("run SHA-256 tool {program}"), error)); continue; }
     };
@@ -668,7 +688,7 @@ fn digest(path: &Path) -> Result<String, Error> {
       continue;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(digest) = text.split_whitespace().find(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+    if let Some(digest) = text.split_whitespace().find(|token| is_sha256_hex(token)) {
       return Ok(digest.to_ascii_lowercase());
     }
     failure = Some(format!("no SHA-256 in {program} output").into());
@@ -687,17 +707,23 @@ fn is_zip(archive: &Path) -> Result<bool, Error> {
 
 /// Archives are ZIPs; an extractor that silently skips entries is worse than none.
 fn unpack(archive: &Path, into: &Path) -> Result<(), Error> {
-  let mut unzip = Command::new("unzip");
-  unzip.args(["-q", "-o"]).arg(archive).arg("-d").arg(into);
-  let mut tar = Command::new("tar");
-  tar.arg("-xf").arg(archive).arg("-C").arg(into);
-  let (first, second, fallback) = if is_zip(archive)? {
-    (&mut unzip as &mut Command, &mut tar as &mut Command, "unzip or tar")
-  } else {
-    (&mut tar as &mut Command, &mut unzip as &mut Command, "tar or unzip")
+  let run_unzip = || {
+    let mut cmd = Command::new("unzip");
+    cmd.args(["-q", "-o"]).arg(archive).arg("-d").arg(into);
+    run(&mut cmd)
   };
-  if run(first).is_ok() { return Ok(()); }
-  run(second).map_err(|error| error.context(format!("no usable extractor ({fallback})")))
+  let run_tar = || {
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf").arg(archive).arg("-C").arg(into);
+    run(&mut cmd)
+  };
+  if is_zip(archive)? {
+    if run_unzip().is_ok() { return Ok(()); }
+    run_tar().map_err(|error| error.context("no usable extractor (unzip or tar)"))
+  } else {
+    if run_tar().is_ok() { return Ok(()); }
+    run_unzip().map_err(|error| error.context("no usable extractor (tar or unzip)"))
+  }
 }
 
 fn run(command: &mut Command) -> Result<(), Error> {
@@ -713,14 +739,15 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), Error> {
   fs::create_dir_all(to).map_err(|error| Error::with_source(format!("create {}", to.display()), error))?;
   for entry in fs::read_dir(from).map_err(|error| Error::with_source(format!("read {}", from.display()), error))? {
     let entry = entry.map_err(|error| Error::with_source(format!("read entry in {}", from.display()), error))?;
+    let path = entry.path();
     let target = to.join(entry.file_name());
-    let kind = entry.file_type().map_err(|error| Error::with_source(format!("inspect {}", entry.path().display()), error))?;
+    let kind = entry.file_type().map_err(|error| Error::with_source(format!("inspect {}", path.display()), error))?;
     if kind.is_dir() {
-      copy_dir(&entry.path(), &target)?;
+      copy_dir(&path, &target)?;
     } else if kind.is_symlink() {
-      copy_symlink(entry.path(), &target)?;
+      copy_symlink(path, &target)?;
     } else {
-      fs::copy(entry.path(), &target).map_err(|error| Error::with_source(format!("copy {} to {}", entry.path().display(), target.display()), error))?;
+      fs::copy(&path, &target).map_err(|error| Error::with_source(format!("copy {} to {}", path.display(), target.display()), error))?;
     }
   }
   Ok(())

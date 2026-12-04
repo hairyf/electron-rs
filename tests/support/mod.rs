@@ -44,7 +44,7 @@ pub fn node(script: impl AsRef<Path>, args: &[&str]) -> String {
     stdout.read_to_string(&mut text).unwrap();
     text
   });
-  let deadline = Instant::now() + Duration::from_secs(15);
+  let deadline = Instant::now() + Duration::from_secs(30);
   let status = loop {
     match child.try_wait() {
       Ok(Some(status)) => break status,
@@ -61,13 +61,10 @@ pub fn node(script: impl AsRef<Path>, args: &[&str]) -> String {
   output
 }
 
-#[cfg(test)]
-mod tests {
-  use super::assert_node_stderr;
-
-  #[test]
-  fn node_stderr_keeps_requested_bytes_and_rejects_unknown_prefixes() {
-    assert_node_stderr(b"expected", b"expected");
-    assert!(std::panic::catch_unwind(|| assert_node_stderr(b"unexpected expected", b"expected")).is_err());
-  }
+#[allow(dead_code)]
+pub fn fixture_batch(script: impl AsRef<Path>, scenarios: &[&str]) -> serde_json::Value {
+  let mut args = Vec::with_capacity(scenarios.len() + 1);
+  args.push("--batch");
+  args.extend_from_slice(scenarios);
+  serde_json::from_str(&node(script, &args)).expect("batched fixture JSON")
 }

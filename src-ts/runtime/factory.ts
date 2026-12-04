@@ -10,6 +10,7 @@ import type { Protocols } from './protocol'
 import type { Transport } from '../socket/transport'
 import { Webview, type WebviewInit, type Webviews } from './webview'
 import { Window, normalizeConstraint, cssColor, type SizeConstraints, type ConstraintInput, type WindowConfig, type WindowEnvironment, type Windows } from './window'
+import { compactObject } from '../utils'
 
 export interface WindowFactory {
   createWindow(params: Record<string, any>): { windowId: number }
@@ -32,13 +33,20 @@ export interface FactoryDependencies {
 }
 
 type Params = Record<string, any>
-type PopupContext = { request: number; opener: Webview }
+
+const WINDOW_EVENTS = ['resize', 'move', 'focus', 'blur', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'] as const
+const MICA_EFFECTS = new Set(['mica', 'micaDark', 'micaLight'])
+const TABBED_EFFECTS = new Set(['tabbed', 'tabbedDark', 'tabbedLight'])
+const ACRYLIC_EFFECTS = new Set(['acrylic', 'blur'])
 
 export class Factory implements WindowFactory {
   private readonly customSessions = new Set<Session>()
   private readonly guestPlans = new Map<number, { host: Webview; init: WebviewInit; preload: string }>()
   private readonly guestAttachments = new Map<string, { host: Webview; init: WebviewInit; preload: string }>()
   private readonly guestAttachmentIds = new Map<Webview, Map<number, { host: Webview; init: WebviewInit; preload: string }>>()
+  private readonly preloadDirs = new Set<string>()
+  private preloadBase?: string
+  private preloadCleanupRegistered = false
 
   private readonly browser: BrowserGuests
 
@@ -96,7 +104,7 @@ export class Factory implements WindowFactory {
       constraints[key] = normalizeConstraint((params.sizeConstraints && Object.hasOwn(params.sizeConstraints, key) ? params.sizeConstraints[key] : config[key]) as ConstraintInput)
     }
     const popup = params.newWindowRequest !== undefined
-    const active = (this.deps.policies as Policies & { activePopup?: PopupContext }).activePopup
+    const active = this.deps.policies.activePopup
     if (popup && (!Number.isSafeInteger(params.newWindowRequest) || !active || active.request !== params.newWindowRequest || this.deps.popups.has(active.request))) throw new Error('invalid or consumed native popup opener')
     const webview = params.webview as WebviewInit | undefined
     if (popup && !webview) throw new Error('native popup requires a main webview')
@@ -150,13 +158,17 @@ export class Factory implements WindowFactory {
     if (params.guestHost !== undefined) {
       const host = this.deps.webviews.get(params.guestHost)
       const origin = new URL(init.url).origin
-      if (host.window !== window || host.adopted || origin === 'null' || [...this.guestPlans.values()].some(plan => plan.host === host && plan.init.url === init.url)) throw new Error('invalid or duplicate guest registration')
+      let duplicate = false
+      for (const plan of this.guestPlans.values()) {
+        if (plan.host === host && plan.init.url === init.url) { duplicate = true; break }
+      }
+      if (host.window !== window || host.adopted || origin === 'null' || duplicate) throw new Error('invalid or duplicate guest registration')
       init.ipcOrigin = origin
       const preload = this.writeInitPreload(webviewId, params.initScripts, origin, params.preloadScripts)
       this.guestPlans.set(webviewId, { host, init, preload })
       return { webviewId }
     }
-    const config = { ...window.configuration, ...Object.fromEntries(Object.entries(params).filter(([, value]) => value != null)) } as WindowConfig
+    const config = { ...window.configuration, ...compactObject(params) } as WindowConfig
     const inheritedSession = this.deps.webviews.main(window)?.contents.session
     const targetSession = this.sessionFor(init) ?? (inheritedSession && !this.deps.protocols.authenticatedHosts.ownsSession(inheritedSession) ? inheritedSession : session.defaultSession)
     const webPreferences = this.webPreferences(init, config, targetSession)
@@ -221,13 +233,13 @@ export class Factory implements WindowFactory {
     const style = String(config.titleBarStyle ?? 'visible').toLowerCase()
     if (!['visible', 'transparent', 'overlay'].includes(style)) throw new Error('invalid title bar style')
     const webview = params.webview ?? {}
-    const pageConfig = { ...config, ...Object.fromEntries(Object.entries(webview).filter(([, value]) => value != null)) } as WindowConfig
+    const pageConfig = { ...config, ...compactObject(webview) } as WindowConfig
     const color = cssColor(config.backgroundColor)
     const effects = (config.windowEffects as { effects?: string[] } | undefined)?.effects ?? []
     const material = process.platform !== 'win32' ? undefined
-      : effects.some(effect => ['mica', 'micaDark', 'micaLight'].includes(effect)) ? 'mica'
-        : effects.some(effect => ['tabbed', 'tabbedDark', 'tabbedLight'].includes(effect)) ? 'tabbed'
-          : effects.some(effect => ['acrylic', 'blur'].includes(effect)) ? 'acrylic' : undefined
+      : effects.some(effect => MICA_EFFECTS.has(effect)) ? 'mica'
+        : effects.some(effect => TABBED_EFFECTS.has(effect)) ? 'tabbed'
+          : effects.some(effect => ACRYLIC_EFFECTS.has(effect)) ? 'acrylic' : undefined
     return {
       title: config.title ?? 'Electron Runtime', useContentSize: true,
       width: Math.max(1, Math.round(config.width ?? 800)), height: Math.max(1, Math.round(config.height ?? 600)),
@@ -264,11 +276,21 @@ export class Factory implements WindowFactory {
   private writeInitPreload(webviewId?: number, initScripts?: unknown[], origin?: string, preloadScripts?: unknown[]): string {
     const scripts = (initScripts ?? []).map((item) => typeof item === 'string' ? { script: item, mainFrameOnly: true } : item)
     const extra = (preloadScripts ?? []).filter((item): item is string => typeof item === 'string')
-    if (!scripts.length && !origin && !extra.length) return path.join(__dirname, '..', 'preload.cjs')
+    const basePath = path.join(__dirname, '..', 'preload.cjs')
+    if (!scripts.length && !origin && !extra.length) return basePath
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tauri-runtime-electron-preload-'))
     const file = path.join(directory, `${webviewId ?? 'guest'}.cjs`)
-    app.once('will-quit', () => fs.rmSync(directory, { recursive: true, force: true }))
-    const source = `${fs.readFileSync(path.join(__dirname, '..', 'preload.cjs'), 'utf8')}\n${extra.map(script => `\n${script}\n`).join('')}for (const entry of ${JSON.stringify(scripts)}) {\n  if (${JSON.stringify(origin ?? null)} && location.origin !== ${JSON.stringify(origin ?? null)}) continue\n  if (entry.mainFrameOnly && !process.isMainFrame) continue\n  try { require('electron').webFrame.executeJavaScript(entry.script) } catch (error) { console.error('init script failed', error) }\n}\n`
+    this.preloadDirs.add(directory)
+    if (!this.preloadCleanupRegistered) {
+      this.preloadCleanupRegistered = true
+      app.once('will-quit', () => {
+        for (const dir of this.preloadDirs) fs.rmSync(dir, { recursive: true, force: true })
+        this.preloadDirs.clear()
+      })
+    }
+    this.preloadBase ??= fs.readFileSync(basePath, 'utf8')
+    const originLiteral = JSON.stringify(origin ?? null)
+    const source = `${this.preloadBase}\n${extra.map(script => `\n${script}\n`).join('')}for (const entry of ${JSON.stringify(scripts)}) {\n  if (${originLiteral} && location.origin !== ${originLiteral}) continue\n  if (entry.mainFrameOnly && !process.isMainFrame) continue\n  try { require('electron').webFrame.executeJavaScript(entry.script) } catch (error) { console.error('init script failed', error) }\n}\n`
     fs.writeFileSync(file, source)
     return file
   }
@@ -280,7 +302,7 @@ export class Factory implements WindowFactory {
     window.on('themeChanged', (payload) => this.deps.transport.send('window.themeChanged', { windowId: id, ...payload }))
     window.on('appCommand', (command) => this.deps.webviews.dispatchAppCommand(window, command))
     const emit = (event: string) => { if (!window.destroyed) this.deps.transport.send('window.event', { windowId: id, event, ...window.geometry() }) }
-    for (const [nativeEvent, event] of [['resize', 'resize'], ['move', 'move'], ['focus', 'focus'], ['blur', 'blur'], ['maximize', 'maximize'], ['unmaximize', 'unmaximize'], ['enter-full-screen', 'enter-full-screen'], ['leave-full-screen', 'leave-full-screen']] as const) (window.native as any).on(nativeEvent, () => emit(event))
+    for (const event of WINDOW_EVENTS) (window.native as any).on(event, () => emit(event))
     window.native.on('close', (event) => { if (!this.deps.transport.closed && window.requestClose()) event.preventDefault() })
     window.native.once('closed', () => {
       for (const [request, plan] of this.deps.popups) if (plan.window === window) this.deps.popups.delete(request)
@@ -299,9 +321,10 @@ export class Factory implements WindowFactory {
     webview.on('titleChanged', (title) => this.deps.transport.send('webview.titleChanged', { webviewId: id, title }))
     webview.on('processGone', (details) => this.deps.transport.send('webview.processGone', { webviewId: id, ...details }))
     webview.on('closed', () => {
-      for (const plan of [...this.guestPlans.values(), ...this.guestAttachments.values()]) {
-        if (plan.host === webview) this.closeWebview(plan.init.webviewId)
-      }
+      const toClose: number[] = []
+      for (const plan of this.guestPlans.values()) if (plan.host === webview) toClose.push(plan.init.webviewId)
+      for (const plan of this.guestAttachments.values()) if (plan.host === webview) toClose.push(plan.init.webviewId)
+      for (const guestId of toClose) this.closeWebview(guestId)
       this.deps.webviews.delete(id)
       this.deps.transport.send('webview.closed', { webviewId: id })
     })
@@ -310,7 +333,10 @@ export class Factory implements WindowFactory {
     const contents = webview.contents
     contents.on('will-attach-webview', (event, preferences, params) => {
       this.guestPreferences(webview, preferences)
-      const plan = [...this.guestPlans.values()].find(plan => plan.host === webview && plan.init.url === params?.src)
+      let plan: { host: Webview; init: WebviewInit; preload: string } | undefined
+      for (const candidate of this.guestPlans.values()) {
+        if (candidate.host === webview && candidate.init.url === params?.src) { plan = candidate; break }
+      }
       if (!plan) return
       const current = new URL(contents.getURL())
       const initial = new URL(webview.initialUrl)
@@ -336,7 +362,7 @@ export class Factory implements WindowFactory {
         if (plan && ids) {
           ids.delete(instanceId)
           if (!ids.size) this.guestAttachmentIds.delete(webview)
-          this.adoptGuest(webview, guest, guest.getURL(), plan)
+          this.adoptGuest(webview, guest, plan)
           return
         }
       }
@@ -353,20 +379,23 @@ export class Factory implements WindowFactory {
     preferences.webviewTag = host.window.configuration.webviewTag ?? true
   }
 
-  private adoptGuest(host: Webview, contents: WebContents, url = contents.getURL(), attachedPlan?: { host: Webview; init: WebviewInit; preload: string }): void {
+  private adoptGuest(host: Webview, contents: WebContents, attachedPlan?: { host: Webview; init: WebviewInit; preload: string }): void {
     if (this.deps.webviews.forContents(contents.id)) return
     const plan = attachedPlan && this.guestAttachments.get(attachedPlan.preload) === attachedPlan ? attachedPlan : undefined
-    if (!plan && [...this.guestAttachments.values()].some(plan => plan.host === host)) return
+    if (!plan) {
+      for (const candidate of this.guestAttachments.values()) if (candidate.host === host) return
+    }
     const window = host.window
     if (plan) this.guestAttachments.delete(plan.preload)
     const webviewId = plan?.init.webviewId ?? Factory.nextGuestWebviewId++
+    const currentUrl = contents.getURL()
     const page = new Webview(window, webviewId, undefined,
-      plan?.init ?? { webviewId, url: contents.getURL(), autoResize: true, policy: host.webviewPolicy },
+      plan?.init ?? { webviewId, url: currentUrl, autoResize: true, policy: host.webviewPolicy },
       window.configuration.devtools !== false, contents)
     this.deps.webviews.add(page)
     this.wireWebview(page)
     this.deps.policies.attach(page)
-    this.deps.transport.send('webview.attached', { webviewId, windowId: window.id, contentsId: contents.id, url: contents.getURL() })
+    this.deps.transport.send('webview.attached', { webviewId, windowId: window.id, contentsId: contents.id, url: currentUrl })
   }
 
   private static nextGuestWebviewId = 1 << 20

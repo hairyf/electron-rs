@@ -12,7 +12,7 @@ import { noop } from '../utils'
  * - Worker：由 `new Worker(__filename)` 重新执行本文件，独占 socket
  *
  * 之所以不拆：Worker 靠 `__filename` 自举，拆开就失去"同一个文件既可当入口
- * 又可被 import"这个前提。构建时必须让它保持独立产物（assets/ipc.cjs），
+ * 又可被 import"这个前提。构建时必须让它保持独立产物（assets/socket/ipc.cjs），
  * 不能内联进 main 的 bundle，否则 `__filename` 会指向 main.cjs。
  *
  * 存在的理由只有一个：主线程执行同步策略回调时会被 Atomics.wait 冻结，
@@ -56,13 +56,40 @@ export interface IPCEvents {
   request: [req: IPCRequestPayload, synchronous: boolean]
 }
 
+const SIGNAL_VERSION = 0
+const SIGNAL_CLOSED = 1
+const SIGNAL_READY = 2
+
+class Queue<T> {
+  private items: (T | undefined)[] = []
+  private head = 0
+
+  push(item: T): void {
+    this.items.push(item)
+  }
+
+  shift(): T | undefined {
+    if (this.head >= this.items.length) return undefined
+    const item = this.items[this.head]
+    this.items[this.head++] = undefined
+    if (this.head === this.items.length) {
+      this.items.length = 0
+      this.head = 0
+    } else if (this.head >= 64 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head)
+      this.head = 0
+    }
+    return item
+  }
+}
+
 export class IPC extends EventEmitter<IPCEvents> {
   private readonly worker: Worker
   private readonly channel: MessagePort
   private readonly state: Int32Array
   private readonly replies = new Map<number, unknown>()
-  private readonly inbox: IPCIncomingMessage[] = []
-  private readonly deferred: IPCIncomingMessage[] = []
+  private readonly inbox = new Queue<IPCIncomingMessage>()
+  private readonly deferred = new Queue<IPCIncomingMessage>()
   private scheduled = false
   private nextRequest = 0
   private _closed = false
@@ -74,10 +101,10 @@ export class IPC extends EventEmitter<IPCEvents> {
     const signal = new SharedArrayBuffer(12)
     this.state = new Int32Array(signal)
     if (readiness) readiness.then(() => {
-      Atomics.store(this.state, 2, 1)
-      Atomics.notify(this.state, 2)
+      Atomics.store(this.state, SIGNAL_READY, 1)
+      Atomics.notify(this.state, SIGNAL_READY)
     }, () => this.close())
-    else Atomics.store(this.state, 2, 1)
+    else Atomics.store(this.state, SIGNAL_READY, 1)
 
     this.worker = new Worker(__filename, {
       workerData: { port, channel: port2, signal } satisfies IPCWorkerData,
@@ -95,7 +122,7 @@ export class IPC extends EventEmitter<IPCEvents> {
   }
 
   get closed(): boolean {
-    return this._closed || Atomics.load(this.state, 1) !== 0
+    return this._closed || Atomics.load(this.state, SIGNAL_CLOSED) !== 0
   }
 
   /** 单向消息。 */
@@ -128,7 +155,7 @@ export class IPC extends EventEmitter<IPCEvents> {
       for (;;) {
         // 先读版本号再检查消息：期间若有通知，要么消息已进 inbox，
         // 要么 Atomics.wait 因版本变化立即返回，不会错过唤醒。
-        const version = Atomics.load(this.state, 0)
+        const version = Atomics.load(this.state, SIGNAL_VERSION)
         const response = this.replies.get(id)
         if (response !== undefined) return response as T
         if (this.closed) throw new Error('host IPC closed during native policy request')
@@ -138,7 +165,7 @@ export class IPC extends EventEmitter<IPCEvents> {
 
         const incoming = this.nextMessage()
         if (incoming) this.dispatch(incoming, true)
-        else Atomics.wait(this.state, 0, version, remaining)
+        else Atomics.wait(this.state, SIGNAL_VERSION, version, remaining)
       }
     } finally {
       this.replies.delete(id)
@@ -148,11 +175,11 @@ export class IPC extends EventEmitter<IPCEvents> {
   close = (): void => {
     if (this._closed) return
     this._closed = true
-    Atomics.store(this.state, 1, 1)
-    Atomics.add(this.state, 0, 1)
-    Atomics.notify(this.state, 0)
-    Atomics.store(this.state, 2, 1)
-    Atomics.notify(this.state, 2)
+    Atomics.store(this.state, SIGNAL_CLOSED, 1)
+    Atomics.add(this.state, SIGNAL_VERSION, 1)
+    Atomics.notify(this.state, SIGNAL_VERSION)
+    Atomics.store(this.state, SIGNAL_READY, 1)
+    Atomics.notify(this.state, SIGNAL_READY)
     this.channel.close()
     this.worker.terminate().catch(noop)
     this.emit('close')
@@ -199,14 +226,14 @@ function thread(): void {
   let buffer = ''
 
   process.once('exit', () => {
-    Atomics.store(state, 1, 1)
-    Atomics.add(state, 0, 1)
-    Atomics.notify(state, 0)
+    Atomics.store(state, SIGNAL_CLOSED, 1)
+    Atomics.add(state, SIGNAL_VERSION, 1)
+    Atomics.notify(state, SIGNAL_VERSION)
   })
 
   // Rust bounds unauthenticated peers to 500 ms; connect only when ready to authenticate.
-  while (Atomics.load(state, 2) === 0 && Atomics.load(state, 1) === 0) Atomics.wait(state, 2, 0)
-  if (Atomics.load(state, 1) !== 0) { channel.close(); return }
+  while (Atomics.load(state, SIGNAL_READY) === 0 && Atomics.load(state, SIGNAL_CLOSED) === 0) Atomics.wait(state, SIGNAL_READY, 0)
+  if (Atomics.load(state, SIGNAL_CLOSED) !== 0) { channel.close(); return }
 
   const socket = net.connect(port, '127.0.0.1')
   socket.setEncoding('utf8')
@@ -220,7 +247,7 @@ function thread(): void {
   })
 
   function close(): void {
-    Atomics.store(state, 1, 1)
+    Atomics.store(state, SIGNAL_CLOSED, 1)
     notify({ closed: true })
     channel.close()
   }
@@ -228,23 +255,27 @@ function thread(): void {
   /** 先投递消息再递增信号，避免主线程被唤醒时还看不到消息。 */
   function notify(message: IPCIncomingMessage): void {
     channel.postMessage(message)
-    Atomics.add(state, 0, 1)
-    Atomics.notify(state, 0)
+    Atomics.add(state, SIGNAL_VERSION, 1)
+    Atomics.notify(state, SIGNAL_VERSION)
   }
 
   /** 一行一条 JSON；解析失败说明协议被破坏，直接断开。 */
   function receive(chunk: string): void {
     buffer += chunk
+    let start = 0
     let index: number
-    while ((index = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, index)
-      buffer = buffer.slice(index + 1)
+    while ((index = buffer.indexOf('\n', start)) !== -1) {
+      const line = buffer.slice(start, index)
+      start = index + 1
       try {
         notify({ request: JSON.parse(line) as IPCRequestPayload })
       } catch {
+        buffer = ''
         socket.destroy(new Error('invalid host IPC message'))
+        return
       }
     }
+    if (start > 0) buffer = buffer.slice(start)
   }
 }
 

@@ -21,21 +21,12 @@ export const noop = (): void => {}
 export const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   typeof (value as PromiseLike<unknown> | null)?.then === 'function'
 
-/**
- * 已绑定作用域的日志出口。需要日志的模块各自 createLogger，不经过组合根传递。
- *
- * 直接写 console：Electron 的 stdout/stderr 由 Rust 继承（ipc.rs 只 pipe 了 stdin），
- * 所以不需要另开文件或 IPC 通道。代价是打包成 GUI 后若无人收集 stderr，日志会丢。
- */
-export interface Logger {
-  error(...args: unknown[]): void
-  warn(...args: unknown[]): void
-}
-
-export function createLogger(scope: string): Logger {
-  const prefix = `[${scope}]`
-  return {
-    error: (...args) => console.error(prefix, ...args),
-    warn: (...args) => console.warn(prefix, ...args),
+/** 只保留非 null/undefined 的字段，避免 Object.fromEntries(Object.entries(...).filter(...)) 多次分配。 */
+export function compactObject<T extends Record<string, unknown>>(source: T): Partial<T> {
+  const result: Record<string, unknown> = {}
+  for (const key in source) {
+    const value = source[key]
+    if (value != null) result[key] = value
   }
+  return result as Partial<T>
 }

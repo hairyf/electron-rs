@@ -1,14 +1,14 @@
 // Observe the real main-process code with native objects replaced by doubles.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { createRuntime, runtimeModules } from './runtime-modules.mjs'
 
 const require = createRequire(import.meta.url)
+
+async function run(scenario) {
 let nextId = 0
 let ready
 let contextMenu
@@ -267,15 +267,15 @@ const context = vm.createContext({
     : name === 'node:os' ? { tmpdir: () => '.', release: () => '10.0.22631' }
       : name.endsWith('appkit.node') ? appkit : require(name),
   process: { argv: ['node', 'main.cjs', '--port', '1'], env: {}, platform:
-    ['backgrounds', 'linux-state', 'linux-focus'].includes(process.argv[2]) ? 'linux'
-      : ['macos-center-focus', 'lifecycle', 'restore', 'app-menu'].includes(process.argv[2]) ? 'darwin' : 'win32' },
+    ['backgrounds', 'linux-state', 'linux-focus'].includes(scenario) ? 'linux'
+      : ['macos-center-focus', 'lifecycle', 'restore', 'app-menu'].includes(scenario) ? 'darwin' : 'win32' },
   Buffer, URL, Error, console,
   setTimeout(callback, delay) { const timer = { callback, delay }; timers.add(timer); return timer },
   clearTimeout: (timer) => timers.delete(timer),
   setImmediate: (callback) => tasks.push(callback),
 })
 let ipc
-if (process.argv[2] === 'rpc') {
+if (scenario === 'rpc') {
   // Execute both production IPC endpoints in separate VMs; only native worker/channel APIs are doubles.
   let spawnWorker
   class MessageChannel {
@@ -354,7 +354,7 @@ const createChildren = async () => {
 }
 
 let result
-switch (process.argv[2]) {
+switch (scenario) {
   case 'geometry': {
     const host = await createHost()
     const cursor = await call('window.cursorPosition', {})
@@ -1662,9 +1662,18 @@ switch (process.argv[2]) {
       hidden, shown: (await call('window.geometry', { windowId: 2 })).visible, timers: timers.size }
     break
   }
-  default: throw new Error(`unknown scenario ${process.argv[2]}`)
+  default: throw new Error(`unknown scenario ${scenario}`)
 }
 for (const view of inspect('state.childWebviews').values()) {
   assert.equal(view.view.options.webPreferences.webviewTag, true, '<webview> guests are first-class webviews')
 }
-console.log(JSON.stringify(result))
+return result
+}
+
+if (process.argv[2] === '--batch') {
+  const out = {}
+  for (const name of process.argv.slice(3)) out[name] = await run(name)
+  console.log(JSON.stringify(out))
+} else {
+  console.log(JSON.stringify(await run(process.argv[2])))
+}

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { BrowserWindowConstructorOptions, Session, WebContents } from 'electron'
+import { noop } from '../utils'
 import type { DownloadDecision, Downloads } from './downloads'
 import type { Webview, Webviews } from './webview'
 import type { Window, Windows } from './window'
@@ -28,7 +29,16 @@ export interface ConfigurePayload {
   safeBrowsing?: boolean
 }
 interface NavigationEntry { finish(allow: boolean, retired?: boolean): void; timer: NodeJS.Timeout; onDestroyed(): void; nativeId: number; contents: WebContents }
-const noop = (): void => {}
+
+const PERMISSION_MAP: Record<string, PermissionKind> = {
+  geolocation: 'geolocation',
+  notifications: 'notifications',
+  'clipboard-read': 'clipboard-read',
+  'display-capture': 'display-capture',
+  midi: 'midi',
+  midiSysex: 'midi',
+  sensors: 'sensors',
+}
 /**
  * Writes one preference into the session's Chromium preferences.
  *
@@ -61,7 +71,15 @@ const popupGeometry = (features: string): Pick<PopupDetails, 'position' | 'size'
 }
 
 export class Policies {
-  private readonly sessions = new WeakSet<Session>(); private readonly navigations = new Map<number, NavigationEntry>(); private readonly nativeNavigations = new WeakMap<Session, Map<number, NavigationEntry>>(); private readonly permissions = new Map<number, (allow: boolean) => void>(); private nextNavigationRequest = 0; private nextDownloadRequest = 0; private nextPermissionRequest = 0; private nextPopupRequest = 0; private disposed = false
+  private readonly sessions = new WeakSet<Session>()
+  private readonly navigations = new Map<number, NavigationEntry>()
+  private readonly nativeNavigations = new WeakMap<Session, Map<number, NavigationEntry>>()
+  private readonly permissions = new Map<number, (allow: boolean) => void>()
+  private nextNavigationRequest = 0
+  private nextDownloadRequest = 0
+  private nextPermissionRequest = 0
+  private nextPopupRequest = 0
+  private disposed = false
   private popup?: { request: number; opener: Webview }
   /** The pending answer to a native exit request, held while the host decides. */
   private exitRequest?: (allow: boolean) => void
@@ -120,14 +138,29 @@ export class Policies {
       const webview = contentsId === undefined ? undefined : this.host.webviews.forContents(contentsId)
       const contents = webview?.contents
       if (webview && details.resourceType === 'mainFrame' && !webview.acceptsNavigation(details.url)) { callback({ cancel: true }); return }
-      if (!contents || !['mainFrame', 'subFrame'].includes(details.resourceType) || !webview?.webviewPolicy?.navigation) { callback({}); return }
+      if (!contents || (details.resourceType !== 'mainFrame' && details.resourceType !== 'subFrame') || !webview?.webviewPolicy?.navigation) { callback({}); return }
       const id = ++this.nextNavigationRequest
-      const entry: NavigationEntry = { nativeId: details.id, contents, timer: undefined as unknown as NodeJS.Timeout, onDestroyed: () => finish(false) , finish: (allow, retired = false) => {
-        if (!this.navigations.delete(id)) return; nativeNavigations.delete(details.id); clearTimeout(entry.timer); contents.removeListener('destroyed', entry.onDestroyed); if (retired || this.disposed) return
-        try { if (!allow && details.resourceType === 'mainFrame' && !contents.isDestroyed()) contents.stop() } finally { callback({ cancel: !allow && details.resourceType === 'mainFrame' }) }
-      } }
-      const finish = (allow: boolean) => entry.finish(allow)
-      entry.onDestroyed = () => finish(false); entry.timer = setTimeout(entry.onDestroyed, 15_000); entry.timer.unref(); this.navigations.set(id, entry); nativeNavigations.set(details.id, entry); contents.once('destroyed', entry.onDestroyed)
+      const onDestroyed = () => entry.finish(false)
+      const entry: NavigationEntry = {
+        nativeId: details.id,
+        contents,
+        timer: undefined as unknown as NodeJS.Timeout,
+        onDestroyed,
+        finish: (allow, retired = false) => {
+          if (!this.navigations.delete(id)) return
+          nativeNavigations.delete(details.id)
+          clearTimeout(entry.timer)
+          contents.removeListener('destroyed', onDestroyed)
+          if (retired || this.disposed) return
+          try { if (!allow && details.resourceType === 'mainFrame' && !contents.isDestroyed()) contents.stop() }
+          finally { callback({ cancel: !allow && details.resourceType === 'mainFrame' }) }
+        },
+      }
+      entry.timer = setTimeout(onDestroyed, 15_000)
+      entry.timer.unref()
+      this.navigations.set(id, entry)
+      nativeNavigations.set(details.id, entry)
+      contents.once('destroyed', onDestroyed)
       this.host.transport.send('webview.navigationRequested', { id, webviewId: webview.id, url: details.url })
     })
     session.on('will-download', (event, item, contents) => {
@@ -173,5 +206,5 @@ export class Policies {
 
 export function permissionKind(permission: string, details?: { mediaTypes?: string[] }): PermissionKind | undefined {
   if (permission === 'media') return details?.mediaTypes?.includes('video') ? 'camera' : 'microphone'
-  return ({ geolocation: 'geolocation', notifications: 'notifications', 'clipboard-read': 'clipboard-read', 'display-capture': 'display-capture', midi: 'midi', midiSysex: 'midi', sensors: 'sensors' } as Record<string, PermissionKind>)[permission]
+  return PERMISSION_MAP[permission]
 }

@@ -175,20 +175,33 @@ fn validate_image(bytes: &[u8], width: u8, height: u8) -> Result<(), Error> {
   }
   let header = le32(bytes, 0)? as usize;
   let bits = le16(bytes, 14)?;
+  let compression = le32(bytes, 16)?;
   if !matches!(header, 40 | 108 | 124) || header > bytes.len()
     || le32(bytes, 4)? != width || le32(bytes, 8)? != height * 2
     || le16(bytes, 12)? != 1 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32)
-    || (!matches!(le32(bytes, 16)?, 0 | 3 | 6))
-    || (le32(bytes, 16)? != 0 && bits < 16)
+    || !matches!(compression, 0 | 3 | 6)
+    || (compression != 0 && bits < 16)
   {
     return Err("invalid DIB icon header/dimensions".into());
   }
   let colors = le32(bytes, 32)? as usize;
-  let palette = if bits <= 8 { if colors == 0 { 1 << bits } else { colors } } else { colors };
-  let masks = if header == 40 && le32(bytes, 16)? == 3 { 12 } else { 0 };
-  let pixel_bytes = (width as usize).checked_mul(bits as usize).ok_or("DIB width overflows")?.div_ceil(32).checked_mul(4).and_then(|size| size.checked_mul(height as usize)).ok_or("DIB pixel size overflows")?;
-  let mask_bytes = (width as usize).div_ceil(32).checked_mul(4).and_then(|size| size.checked_mul(height as usize)).ok_or("DIB mask size overflows")?;
-  let required = palette.checked_mul(4).and_then(|size| size.checked_add(header + masks + pixel_bytes + mask_bytes)).ok_or("DIB icon size overflows")?;
+  let palette = if bits <= 8 && colors == 0 { 1 << bits } else { colors };
+  let masks = if header == 40 && compression == 3 { 12 } else { 0 };
+  let pixel_bytes = (width as usize)
+    .checked_mul(bits as usize).ok_or("DIB width overflows")?
+    .div_ceil(32)
+    .checked_mul(4)
+    .and_then(|stride| stride.checked_mul(height as usize))
+    .ok_or("DIB pixel size overflows")?;
+  let mask_bytes = (width as usize)
+    .div_ceil(32)
+    .checked_mul(4)
+    .and_then(|stride| stride.checked_mul(height as usize))
+    .ok_or("DIB mask size overflows")?;
+  let required = palette
+    .checked_mul(4)
+    .and_then(|size| size.checked_add(header + masks + pixel_bytes + mask_bytes))
+    .ok_or("DIB icon size overflows")?;
   if required > bytes.len() {
     return Err("truncated DIB icon pixels/mask".into());
   }
@@ -360,7 +373,10 @@ impl VersionNode {
       return Err("version resource nesting exceeds the Windows version schema".into());
     }
     let length = le16(bytes, 0)? as usize;
-    let bytes = bytes.get(..length).filter(|bytes| bytes.len() >= 6).ok_or("invalid version node length")?;
+    if length < 6 {
+      return Err("invalid version node length".into());
+    }
+    let bytes = bytes.get(..length).ok_or("invalid version node length")?;
     let value_length = le16(bytes, 2)? as usize;
     let kind = le16(bytes, 4)?;
     if kind > 1 {
@@ -395,9 +411,16 @@ impl VersionNode {
   }
 
   fn encode(&self) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    self.encode_into(&mut bytes)?;
+    Ok(bytes)
+  }
+
+  fn encode_into(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+    let start = bytes.len();
     let value_length = if self.kind == 1 { self.value.len() / 2 } else { self.value.len() };
     let value_length = u16::try_from(value_length).map_err(|_| "version value is too large")?;
-    let mut bytes = vec![0, 0];
+    bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(&value_length.to_le_bytes());
     bytes.extend_from_slice(&self.kind.to_le_bytes());
     for ch in self.key.encode_utf16().chain([0]) { bytes.extend_from_slice(&ch.to_le_bytes()); }
@@ -405,22 +428,31 @@ impl VersionNode {
     bytes.extend_from_slice(&self.value);
     for child in &self.children {
       bytes.resize((bytes.len() + 3) & !3, 0);
-      bytes.extend_from_slice(&child.encode()?);
+      child.encode_into(bytes)?;
     }
-    let length = u16::try_from(bytes.len()).map_err(|_| "rebuilt version resource exceeds 65535 bytes")?;
-    bytes[..2].copy_from_slice(&length.to_le_bytes());
-    Ok(bytes)
+    let length = u16::try_from(bytes.len() - start).map_err(|_| "rebuilt version resource exceeds 65535 bytes")?;
+    bytes[start..start + 2].copy_from_slice(&length.to_le_bytes());
+    Ok(())
   }
 
-  fn set_string(&mut self, key: &str, value: &str) {
-    let value: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+  fn set_encoded_string(&mut self, key: &str, value: &[u8]) {
     if let Some(node) = self.children.iter_mut().find(|node| node.key == key) {
       node.kind = 1;
-      node.value = value;
+      node.value = value.to_vec();
     } else {
-      self.children.push(Self { key: key.into(), kind: 1, value, children: Vec::new() });
+      self.children.push(Self { key: key.into(), kind: 1, value: value.to_vec(), children: Vec::new() });
     }
   }
+
+  #[cfg(test)]
+  fn set_string(&mut self, key: &str, value: &str) {
+    let encoded = encode_utf16_nul(value);
+    self.set_encoded_string(key, &encoded);
+  }
+}
+
+fn encode_utf16_nul(value: &str) -> Vec<u8> {
+  value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }
 
 fn brand_version(bytes: &[u8], name: &str, filename: &str) -> Result<Vec<u8>, Error> {
@@ -432,9 +464,11 @@ fn brand_version(bytes: &[u8], name: &str, filename: &str) -> Result<Vec<u8>, Er
   if strings.children.is_empty() {
     return Err("Electron version resource has no string tables".into());
   }
+  let encoded_name = encode_utf16_nul(name);
+  let encoded_filename = encode_utf16_nul(filename);
   for table in &mut strings.children {
-    for key in ["ProductName", "FileDescription", "InternalName"] { table.set_string(key, name); }
-    table.set_string("OriginalFilename", filename);
+    for key in ["ProductName", "FileDescription", "InternalName"] { table.set_encoded_string(key, &encoded_name); }
+    table.set_encoded_string("OriginalFilename", &encoded_filename);
   }
   root.encode()
 }

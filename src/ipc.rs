@@ -1,5 +1,6 @@
 use std::{
   collections::{HashMap, VecDeque},
+  fmt::Write as _,
   io::{self, BufRead, BufReader, Write},
   net::{Shutdown, TcpListener, TcpStream},
   path::{Path, PathBuf},
@@ -7,7 +8,7 @@ use std::{
   sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender, TrySendError},
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard,
   },
   time::{Duration, Instant},
 };
@@ -66,11 +67,25 @@ impl RpcRequest for TestRequest {
 
 #[cfg(test)]
 fn call(electron: &Electron, method: &'static str, params: Value, timeout: Duration, notification: bool) -> Result<Value, Error> {
+  thread_local! {
+    static RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+  }
   let request = TestRequest { method, params, timeout, deferred: false, notification };
-  tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(electron.call(request))
+  RT.with(|rt| rt.block_on(electron.call(request)))
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 type PendingSender = (String, Option<String>, oneshot::Sender<RpcResult>);
+
+struct WriteJob {
+  line: Vec<u8>,
+  deadline: Instant,
+  timeout_duration: Duration,
+  done: oneshot::Sender<Result<(), Error>>,
+}
 
 struct Subscribers {
   initial: Option<SyncSender<Event>>,
@@ -81,7 +96,7 @@ struct Subscribers {
 /// A connected Electron process with synchronous RPC and event subscriptions.
 pub struct Electron {
   binary: PathBuf,
-  writer: Arc<Mutex<TcpStream>>,
+  writer_tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
   writer_order: Arc<tokio::sync::Mutex<()>>,
   shutdown_stream: TcpStream,
   pending: Mutex<HashMap<u64, PendingSender>>,
@@ -104,8 +119,30 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
   fn drop(&mut self) {
-    self.electron.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+    lock_unpoisoned(&self.electron.pending).remove(&self.id);
   }
+}
+
+fn start_writer(mut stream: TcpStream) -> Result<mpsc::Sender<WriteJob>, Error> {
+  let (tx, rx) = mpsc::channel::<WriteJob>();
+  std::thread::Builder::new()
+    .name("electron-rpc-writer".into())
+    .spawn(move || {
+      while let Ok(job) = rx.recv() {
+        let remaining = job.deadline.saturating_duration_since(Instant::now());
+        let result = if remaining.is_zero() {
+          Err(Error::IpcTimeout { timeout_duration: job.timeout_duration })
+        } else {
+          stream
+            .set_write_timeout(Some(remaining))
+            .and_then(|()| stream.write_all(&job.line))
+            .map_err(Error::from)
+        };
+        let _ = job.done.send(result);
+      }
+    })
+    .map_err(|error| Error::with_source("start Electron IPC writer", error))?;
+  Ok(tx)
 }
 
 impl std::fmt::Debug for Electron {
@@ -269,13 +306,23 @@ impl Electron {
       Err(error) => {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(mut tail) = stderr_tail { tail.stop(); }
         return Err(error.into());
+      }
+    };
+    let writer_tx = match start_writer(writer) {
+      Ok(tx) => tx,
+      Err(error) => {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(mut tail) = stderr_tail { tail.stop(); }
+        return Err(error);
       }
     };
     let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CAPACITY);
     let electron = Arc::new(Self {
       binary,
-      writer: Arc::new(Mutex::new(writer)),
+      writer_tx: Mutex::new(Some(writer_tx)),
       writer_order: Arc::new(tokio::sync::Mutex::new(())),
       shutdown_stream,
       pending: Mutex::new(HashMap::new()),
@@ -339,10 +386,7 @@ impl Electron {
   /// subscriptions and RPC continue. Normal `ipc.closed` is best effort.
   pub fn subscribe(&self) -> Receiver<Event> {
     let (sender, receiver) = mpsc::sync_channel(EVENT_CAPACITY);
-    let mut subscribers = self
-      .subscribers
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut subscribers = lock_unpoisoned(&self.subscribers);
     if !self.closed.load(Ordering::SeqCst) {
       subscribers.future.push(sender);
     }
@@ -352,18 +396,42 @@ impl Electron {
   /// Execute a typed RPC without blocking the calling executor.
   pub async fn call<R: RpcRequest>(&self, request: R) -> Result<R::Response, Error> {
     let timeout = request.timeout();
-    self.call_with_timeout(request, Some(timeout)).await
+    self.call_with_timeout_and_task(request, Some(timeout), None).await
   }
 
-  pub(crate) async fn call_with_timeout<R: RpcRequest>(&self, request: R, timeout: Option<Duration>) -> Result<R::Response, Error> {
+  pub(crate) async fn call_with_timeout_and_task<R: RpcRequest>(
+    &self,
+    request: R,
+    timeout: Option<Duration>,
+    command_task: Option<String>,
+  ) -> Result<R::Response, Error> {
+    #[derive(Serialize)]
+    struct RpcEnvelope<'a, T: Serialize> {
+      id: u64,
+      method: &'a str,
+      params: &'a T,
+      #[serde(skip_serializing_if = "std::ops::Not::not")]
+      asynchronous: bool,
+      #[serde(skip_serializing_if = "std::ops::Not::not")]
+      notification: bool,
+    }
     let method = request.method();
     let deferred = request.deferred();
     let notification = request.notification();
-    let params = serde_json::to_value(request)?;
-    let value = self.rpc_value(method, params, timeout, deferred, notification).await?;
+    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut line = serde_json::to_vec(&RpcEnvelope {
+      id,
+      method,
+      params: &request,
+      asynchronous: deferred,
+      notification,
+    })?;
+    line.push(b'\n');
+    let value = self.send_rpc(id, method, line, timeout, notification, command_task).await?;
     Ok(serde_json::from_value(value)?)
   }
 
+  #[cfg(test)]
   async fn rpc_value(
     &self,
     method: &str,
@@ -372,21 +440,32 @@ impl Electron {
     deferred: bool,
     notification: bool,
   ) -> RpcResult {
-    let started = Instant::now();
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    let command_task = if method == "command.execute" { params["taskId"].as_str().map(str::to_owned) } else { None };
     let mut request = json!({"id": id, "method": method, "params": params});
     if deferred { request["asynchronous"] = json!(true); }
     if notification { request["notification"] = json!(true); }
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
+    self.send_rpc(id, method, line, timeout, notification, None).await
+  }
+
+  async fn send_rpc(
+    &self,
+    id: u64,
+    method: &str,
+    line: Vec<u8>,
+    timeout: Option<Duration>,
+    notification: bool,
+    command_task: Option<String>,
+  ) -> RpcResult {
+    let started = Instant::now();
     if self.closed.load(Ordering::SeqCst) { return Err(Error::ChannelDisconnected); }
     // An unlimited response must still bound socket writes and writer ordering.
     let write_timeout = timeout.unwrap_or(Duration::from_secs(5));
     if write_timeout.is_zero() { return Err(Error::IpcTimeout { timeout_duration: write_timeout }); }
     let deadline = started.checked_add(write_timeout).ok_or(Error::IpcTimeout { timeout_duration: write_timeout })?;
     if notification {
-      self.write_line(line, deadline).await?;
+      self.write_line(line, deadline, write_timeout).await?;
       return Ok(Value::Null);
     }
     let (sender, receiver) = oneshot::channel();
@@ -396,7 +475,7 @@ impl Electron {
       pending.insert(id, (method.to_owned(), command_task, sender));
     }
     let guard = PendingGuard { electron: self, id };
-    if let Err(error) = self.write_line(line, deadline).await {
+    if let Err(error) = self.write_line(line, deadline, write_timeout).await {
       drop(guard);
       self.shutdown();
       return Err(error);
@@ -410,20 +489,22 @@ impl Electron {
     result.unwrap_or(Err(Error::ChannelDisconnected))
   }
 
-  async fn write_line(&self, line: Vec<u8>, deadline: Instant) -> Result<(), Error> {
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    let order = tokio::time::timeout(timeout, Arc::clone(&self.writer_order).lock_owned()).await
-      .map_err(|_| Error::IpcTimeout { timeout_duration: timeout })?;
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    if timeout.is_zero() { return Err(Error::IpcTimeout { timeout_duration: timeout }); }
-    let writer = Arc::clone(&self.writer);
-    let task = tokio::task::spawn_blocking(move || {
-      let _order = order;
-      writer.lock().map_err(|_| Error::from("writer lock poisoned"))
-        .and_then(|mut writer| writer.set_write_timeout(Some(timeout)).and_then(|()| writer.write_all(&line)).map_err(Error::from))
-    });
-    tokio::time::timeout(timeout, task).await.map_err(|_| Error::IpcTimeout { timeout_duration: timeout })?
-      .map_err(|error| Error::with_source("Electron RPC writer failed", error))?
+  async fn write_line(&self, line: Vec<u8>, deadline: Instant, timeout_duration: Duration) -> Result<(), Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _order = tokio::time::timeout(remaining, self.writer_order.lock()).await
+      .map_err(|_| Error::IpcTimeout { timeout_duration })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return Err(Error::IpcTimeout { timeout_duration }); }
+    let (done_tx, done_rx) = oneshot::channel();
+    {
+      let sender = lock_unpoisoned(&self.writer_tx);
+      let Some(tx) = sender.as_ref() else { return Err(Error::ChannelDisconnected); };
+      tx.send(WriteJob { line, deadline, timeout_duration, done: done_tx })
+        .map_err(|_| Error::ChannelDisconnected)?;
+    }
+    tokio::time::timeout(remaining, done_rx).await
+      .map_err(|_| Error::IpcTimeout { timeout_duration })?
+      .unwrap_or(Err(Error::ChannelDisconnected))
   }
 
   /// Build a command that runs this client's binary in Node mode, without RPC.
@@ -459,11 +540,11 @@ impl Electron {
   }
 
   pub(crate) fn remove_command(&self, task_id: &str) {
-    self.command_routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(task_id);
+    lock_unpoisoned(&self.command_routes).remove(task_id);
   }
 
   fn command_output(&self, params: Value) {
-    let mut routes = self.command_routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut routes = lock_unpoisoned(&self.command_routes);
     let Some(task_id) = params["taskId"].as_str().map(str::to_owned) else {
       for (_, mut route) in routes.drain() {
         route.fail(Error::Rpc { method: "command.execute".into(), message: "command.output missing string taskId".into() });
@@ -481,13 +562,8 @@ impl Electron {
     self.disconnect();
     let _ = self.shutdown_stream.shutdown(Shutdown::Both);
     #[cfg(windows)]
-    self.job.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-    if let Some(mut child) = self
-      .child
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .take()
-    {
+    lock_unpoisoned(&self.job).take();
+    if let Some(mut child) = lock_unpoisoned(&self.child).take() {
       let _ = child.kill();
       let _ = child.wait();
     }
@@ -525,15 +601,13 @@ impl Electron {
     if self.closed.swap(true, Ordering::SeqCst) {
       return;
     }
-    for (_, mut route) in self.command_routes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain() {
+    lock_unpoisoned(&self.writer_tx).take();
+    for (_, mut route) in lock_unpoisoned(&self.command_routes).drain() {
       route.fail(Error::ChannelDisconnected);
     }
-    let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let pending = std::mem::take(&mut *lock_unpoisoned(&self.pending));
     for (_, (_, _, sender)) in pending { let _ = sender.send(Err(Error::ChannelDisconnected)); }
-    let mut subscribers = self
-      .subscribers
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut subscribers = lock_unpoisoned(&self.subscribers);
     for sender in subscribers
       .initial
       .take()
@@ -544,44 +618,40 @@ impl Electron {
     }
   }
 
-  fn dispatch(&self, message: Value) {
+  fn dispatch(&self, mut message: Value) {
     if message["event"] == "command.output" || message["method"] == "command.output" {
-      self.command_output(message.get("params").cloned().unwrap_or(Value::Null));
+      let params = message.as_object_mut().and_then(|map| map.remove("params")).unwrap_or(Value::Null);
+      self.command_output(params);
       return;
     }
     let Some(id) = message["id"].as_u64() else {
       self.publish(message);
       return;
     };
-    let Some((method, command_task, waiter)) = self
-      .pending
-      .lock()
-      .ok()
-      .and_then(|mut pending| pending.remove(&id))
-    else {
+    let Some((method, command_task, waiter)) = lock_unpoisoned(&self.pending).remove(&id) else {
       return;
     };
     // The wire guarantees output is flushed before this reply. Closing the
     // route now seals its queue and prevents a later disconnect overriding it.
     if let Some(task_id) = command_task { self.remove_command(&task_id); }
-    let result = message["error"].as_str().map_or_else(
-      || Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-      |error| Err(Error::Rpc { method, message: error.into() }),
-    );
+    let result = match message["error"].as_str() {
+      Some(error) => Err(Error::Rpc { method, message: error.into() }),
+      None => Ok(message.as_object_mut().and_then(|map| map.remove("result")).unwrap_or(Value::Null)),
+    };
     let _ = waiter.send(result);
   }
 
   fn publish(&self, event: Event) {
-    let mut subscribers = self
-      .subscribers
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut subscribers = lock_unpoisoned(&self.subscribers);
     if self.closed.load(Ordering::SeqCst) {
       return;
     }
     let mut initial_dropped = false;
+    let has_future = !subscribers.future.is_empty();
+    let mut event = Some(event);
     if let Some(initial) = &subscribers.initial {
-      match initial.try_send(event.clone()) {
+      let payload = if has_future { event.clone().unwrap() } else { event.take().unwrap() };
+      match initial.try_send(payload) {
         Ok(()) => subscribers.initial_overflowed = false,
         Err(TrySendError::Disconnected(_)) => subscribers.initial = None,
         Err(TrySendError::Full(_)) => {
@@ -593,16 +663,18 @@ impl Electron {
       }
     }
     let mut overflowed = 0;
-    subscribers
-      .future
-      .retain(|sender| match sender.try_send(event.clone()) {
-        Ok(()) => true,
-        Err(TrySendError::Disconnected(_)) => false,
-        Err(TrySendError::Full(_)) => {
-          overflowed += 1;
-          false
-        }
-      });
+    if let Some(event) = event {
+      subscribers
+        .future
+        .retain(|sender| match sender.try_send(event.clone()) {
+          Ok(()) => true,
+          Err(TrySendError::Disconnected(_)) => false,
+          Err(TrySendError::Full(_)) => {
+            overflowed += 1;
+            false
+          }
+        });
+    }
     drop(subscribers);
     if initial_dropped {
       log::warn!(
@@ -642,11 +714,12 @@ fn pump_stderr<R: BufRead>(shared: &StderrTailShared, reader: &mut R, echo: bool
       eprint!("{line}");
     }
     let trimmed = line.trim_end_matches(['\r', '\n']);
-    let mut text: String = trimmed.chars().take(STDERR_TAIL_LINE_CHARS).collect();
-    if trimmed.chars().count() > STDERR_TAIL_LINE_CHARS {
+    let mut chars = trimmed.chars();
+    let mut text: String = chars.by_ref().take(STDERR_TAIL_LINE_CHARS).collect();
+    if chars.next().is_some() {
       text.push('…');
     }
-    let mut tail = shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut tail = lock_unpoisoned(&shared.0);
     if tail.lines.len() >= STDERR_TAIL_LINES {
       tail.lines.pop_front();
     }
@@ -654,11 +727,7 @@ fn pump_stderr<R: BufRead>(shared: &StderrTailShared, reader: &mut R, echo: bool
     drop(tail);
     line.clear();
   }
-  shared
-    .0
-    .lock()
-    .unwrap_or_else(|poisoned| poisoned.into_inner())
-    .done = true;
+  lock_unpoisoned(&shared.0).done = true;
   shared.1.notify_all();
 }
 
@@ -674,21 +743,13 @@ impl StderrTail {
       .spawn(move || pump_stderr(&shared, &mut BufReader::new(stderr), true))
       .ok();
     if reader.is_none() {
-      state
-        .0
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .done = true;
+      lock_unpoisoned(&state.0).done = true;
     }
     Self { state, reader }
   }
 
-  fn lines(&self, wait: Duration) -> Vec<String> {
-    let mut tail = self
-      .state
-      .0
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
+  fn wait_done(&self, wait: Duration) -> MutexGuard<'_, StderrTailState> {
+    let mut tail = lock_unpoisoned(&self.state.0);
     let deadline = Instant::now() + wait;
     while !tail.done {
       let remaining = deadline.saturating_duration_since(Instant::now());
@@ -705,36 +766,18 @@ impl StderrTail {
         break;
       }
     }
-    tail.lines.iter().cloned().collect()
+    tail
+  }
+
+  fn lines(&self, wait: Duration) -> Vec<String> {
+    self.wait_done(wait).lines.iter().cloned().collect()
   }
 
   fn stop(&mut self) {
     let Some(reader) = self.reader.take() else {
       return;
     };
-    let mut tail = self
-      .state
-      .0
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let deadline = Instant::now() + STDERR_TAIL_SETTLE;
-    while !tail.done {
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
-        break;
-      }
-      let (next, timed_out) = self
-        .state
-        .1
-        .wait_timeout(tail, remaining)
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-      tail = next;
-      if timed_out.timed_out() {
-        break;
-      }
-    }
-    let done = tail.done;
-    drop(tail);
+    let done = self.wait_done(STDERR_TAIL_SETTLE).done;
     if done {
       let _ = reader.join();
     }
@@ -835,8 +878,8 @@ fn staged_identity(binary: &Path, script: &Path) -> Result<crate::Metadata, Erro
   };
   let value: Value = serde_json::from_slice(&bytes)
     .map_err(|error| Error::with_source(format!("invalid {}", marker.display()), error))?;
-  // Reuse the staged marker's version, relative-path and canonical containment checks.
-  let staged_binary = crate::metadata::binary(root, None)?;
+  // Reuse the already-parsed marker's version, relative-path and containment checks.
+  let staged_binary = crate::metadata::binary_from_marker(root, &value, &marker)?;
   if std::fs::canonicalize(staged_binary)? != binary {
     return Err(
       format!(
@@ -876,7 +919,11 @@ fn handshake_token() -> Result<String, Error> {
     BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
       .ok().map_err(|error| Error::with_source("generate Electron IPC credential", error))?;
   }
-  Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+  let mut hex = String::with_capacity(bytes.len() * 2);
+  for byte in bytes {
+    let _ = write!(hex, "{byte:02x}");
+  }
+  Ok(hex)
 }
 
 fn read_handshake(reader: &mut BufReader<TcpStream>, deadline: Instant, token: &str) -> Result<String, Error> {
@@ -943,7 +990,7 @@ mod tests {
     let (sender, receiver) = mpsc::sync_channel(EVENT_CAPACITY);
     let electron = Arc::new(Electron {
       binary: PathBuf::new(),
-      writer: Arc::new(Mutex::new(reader.get_ref().try_clone().unwrap())),
+      writer_tx: Mutex::new(Some(start_writer(reader.get_ref().try_clone().unwrap()).unwrap())),
       writer_order: Arc::new(tokio::sync::Mutex::new(())),
       shutdown_stream: reader.get_ref().try_clone().unwrap(),
       pending: Mutex::new(HashMap::new()),
@@ -1032,7 +1079,7 @@ mod tests {
         ]
       }})).unwrap();
       writeln!(reader.get_mut(), "{}", json!({"id":request["id"],"result":{
-        "code":23,"stdout":"AP9h","stderr":"gA=="
+        "code":23,"stdoutBytes":3,"stderrBytes":1
       }})).unwrap();
       reader.get_ref().shutdown(Shutdown::Both).unwrap();
     });
@@ -1573,12 +1620,7 @@ mod tests {
   fn rpc_write_errors_preserve_the_io_source() {
     for posted in [false, true] {
       let (electron, _peer, _reader) = loopback(READY);
-      electron
-        .writer
-        .lock()
-        .unwrap()
-        .shutdown(Shutdown::Write)
-        .unwrap();
+      electron.shutdown_stream.shutdown(Shutdown::Write).unwrap();
       let error = call(&electron, "write", Value::Null, WAIT, posted).unwrap_err();
       assert!(matches!(&error, Error::Io(_)), "{error}");
       assert!(error.source().is_some_and(|cause| cause.is::<io::Error>()));

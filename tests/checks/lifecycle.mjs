@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -28,7 +29,7 @@ if (process.versions.electron) {
   const electron = path.dirname(require.resolve('electron/package.json'))
   const executable = path.join(electron, 'dist', fs.readFileSync(path.join(electron, 'path.txt'), 'utf8').trim())
   assert.ok(fs.existsSync(executable), 'installed Electron executable is required')
-  const directory = fs.mkdtempSync(path.resolve('.lifecycle-check-'))
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'electron-rs-lifecycle-'))
   const sockets = new Set()
   const server = net.createServer(socket => {
     sockets.add(socket)

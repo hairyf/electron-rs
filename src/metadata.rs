@@ -65,8 +65,21 @@ fn has_branding(metadata: &Metadata) -> bool {
 }
 
 /// Compare branding and identity; executable headers remain authoritative.
+#[cfg(test)]
 pub(crate) fn matches(dist: &Path, metadata: &Metadata, target: &DistributionTarget, version: &str, pe: bool) -> Result<bool, Error> {
-  let Ok(value) = read_marker(&dist.join(MARKER)) else { return Ok(false) };
+  let fp = fingerprint(metadata, target, pe)?;
+  matches_with_fingerprint(dist, metadata, target, version, pe, &fp)
+}
+
+pub(crate) fn matches_with_fingerprint(
+  dist: &Path,
+  metadata: &Metadata,
+  target: &DistributionTarget,
+  version: &str,
+  pe: bool,
+  expected_fingerprint: &str,
+) -> Result<bool, Error> {
+  let Ok(Some(value)) = read_marker_if_exists(&dist.join(MARKER)) else { return Ok(false) };
   if value.get("version").and_then(serde_json::Value::as_u64) != Some(MARKER_VERSION as u64)
     || value.get("electronVersion").and_then(serde_json::Value::as_str) != Some(version)
     || value.get("pe").and_then(serde_json::Value::as_bool).unwrap_or(true) != pe
@@ -75,29 +88,55 @@ pub(crate) fn matches(dist: &Path, metadata: &Metadata, target: &DistributionTar
   }
   if !pe && value.get("binary").and_then(serde_json::Value::as_str) != Some(target.executable()) { return Ok(false); }
   if marker_binary(dist, &value, target).ok().flatten().is_none() { return Ok(false); }
-  Ok(value.get("appName") == Some(&serde_json::json!(metadata.app_name))
-    && value.get("identifier") == Some(&serde_json::json!(metadata.identifier))
-    && value.get("fingerprint").and_then(serde_json::Value::as_str) == Some(fingerprint(metadata, target, pe)?.as_str()))
+  Ok(matches_optional_str(value.get("appName"), metadata.app_name.as_deref())
+    && matches_optional_str(value.get("identifier"), metadata.identifier.as_deref())
+    && value.get("fingerprint").and_then(serde_json::Value::as_str) == Some(expected_fingerprint))
+}
+
+fn matches_optional_str(actual: Option<&serde_json::Value>, expected: Option<&str>) -> bool {
+  match (actual, expected) {
+    (Some(serde_json::Value::Null), None) => true,
+    (Some(serde_json::Value::String(actual)), Some(expected)) => actual == expected,
+    _ => false,
+  }
 }
 
 /// Only new stock markers can prove that a prepared binary was never branded.
 /// Legacy markers are still readable at runtime, but cannot seed a stock build.
 pub(crate) fn is_stock(dist: &Path, target: &DistributionTarget) -> Result<bool, Error> {
-  if !dist.join(MARKER).exists() { return Ok(target.verify_binary(&dist.join(target.executable())).is_ok()); }
-  let Ok(value) = read_marker(&dist.join(MARKER)) else { return Ok(false) };
+  let value = match read_marker_if_exists(&dist.join(MARKER)) {
+    Ok(Some(value)) => value,
+    Ok(None) => return Ok(target.verify_binary(&dist.join(target.executable())).is_ok()),
+    Err(_) => return Ok(false),
+  };
   Ok(value.get("pe").and_then(serde_json::Value::as_bool) == Some(false)
     && value.get("binary").and_then(serde_json::Value::as_str) == Some(target.executable())
     && marker_binary(dist, &value, target)?.is_some())
 }
 
 /// Apply branding and persist verified identity only in the private stage.
+#[cfg(test)]
 pub(crate) fn apply(dist: &Path, metadata: &Metadata, target: &DistributionTarget, version: &str, pe: bool) -> Result<(), Error> {
   validate_for(metadata, target, pe)?;
-  if matches(dist, metadata, target, version, pe)? { return Ok(()); }
+  let fp = fingerprint(metadata, target, pe)?;
+  apply_validated(dist, metadata, target, version, pe, &fp)
+}
+
+pub(crate) fn apply_validated(
+  dist: &Path,
+  metadata: &Metadata,
+  target: &DistributionTarget,
+  version: &str,
+  pe: bool,
+  expected_fingerprint: &str,
+) -> Result<(), Error> {
+  if matches_with_fingerprint(dist, metadata, target, version, pe, expected_fingerprint)? { return Ok(()); }
   binary_for(dist, None, target)?;
   let marker = dist.join(MARKER);
-  if marker.exists() {
-    fs::remove_file(&marker).map_err(|error| Error::with_source(format!("remove stale {}", marker.display()), error))?;
+  match fs::remove_file(&marker) {
+    Ok(()) => {}
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    Err(error) => return Err(Error::with_source(format!("remove stale {}", marker.display()), error)),
   }
   let binary = if pe && has_branding(metadata) {
     match target.platform {
@@ -118,7 +157,7 @@ pub(crate) fn apply(dist: &Path, metadata: &Metadata, target: &DistributionTarge
     "appName": metadata.app_name,
     "identifier": metadata.identifier,
     "binary": relative,
-    "fingerprint": fingerprint(metadata, target, pe)?,
+    "fingerprint": expected_fingerprint,
     "pe": pe,
   });
   let temporary = marker.with_extension("json.tmp");
@@ -130,16 +169,20 @@ pub(crate) fn apply(dist: &Path, metadata: &Metadata, target: &DistributionTarge
   fs::rename(&temporary, &marker).map_err(|error| Error::with_source(format!("publish {}", marker.display()), error))
 }
 
-/// Resolve a runtime binary, including legacy markers, without changing files.
-pub(crate) fn binary(dist: &Path, name: Option<&str>) -> Result<PathBuf, Error> {
-  binary_for(dist, name, &DistributionTarget::current()?)
+/// Resolve a runtime binary from an already-parsed marker without re-reading disk.
+pub(crate) fn binary_from_marker(dist: &Path, value: &serde_json::Value, marker_path: &Path) -> Result<PathBuf, Error> {
+  let target = DistributionTarget::current()?;
+  if !matches!(value.get("version").and_then(serde_json::Value::as_u64), Some(1 | 2)) {
+    return Err(format!("unsupported metadata marker: {}", marker_path.display()).into());
+  }
+  marker_binary(dist, value, &target)?
+    .ok_or_else(|| format!("metadata marker has no compatible Electron binary: {}", marker_path.display()).into())
 }
 
 pub(crate) fn binary_for(dist: &Path, name: Option<&str>, target: &DistributionTarget) -> Result<PathBuf, Error> {
   if let Some(name) = name { validate_name(name)?; }
   let marker_path = dist.join(MARKER);
-  if marker_path.exists() {
-    let value = read_marker(&marker_path)?;
+  if let Some(value) = read_marker_if_exists(&marker_path)? {
     return marker_binary(dist, &value, target)?
       .ok_or_else(|| format!("metadata marker has no compatible Electron binary: {}", marker_path.display()).into());
   }
@@ -237,11 +280,14 @@ fn validate_name(name: &str) -> Result<(), Error> {
   }
   if name.ends_with('.') || name.ends_with(' ') { return Err("app_name must not end with a dot or space".into()); }
   // Leave room for the longest Electron helper suffix and the bundle extension.
-  if name.encode_utf16().count() > 220 || name.len() > 220 { return Err("app_name is too long for an executable/helper filename".into()); }
-  let reserved = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
-  if matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-    || (reserved.len() == 4 && (reserved.starts_with("COM") || reserved.starts_with("LPT")) && reserved[3..].parse::<u8>().is_ok_and(|n| (1..=9).contains(&n)))
-  {
+  // UTF-16 code unit count is always <= UTF-8 byte length.
+  if name.len() > 220 { return Err("app_name is too long for an executable/helper filename".into()); }
+  let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+  let is_reserved = ["CON", "PRN", "AUX", "NUL"].iter().any(|r| stem.eq_ignore_ascii_case(r))
+    || (stem.len() == 4
+      && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+      && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+  if is_reserved {
     return Err(format!("app_name is a Windows reserved filename: {name}").into());
   }
   Ok(())
@@ -256,24 +302,41 @@ fn validate_identifier(identifier: &str) -> Result<(), Error> {
   Ok(())
 }
 
-fn read_marker(path: &Path) -> Result<serde_json::Value, Error> {
-  let bytes = fs::read(path).map_err(|error| Error::with_source(format!("read {}", path.display()), error))?;
+fn read_marker_if_exists(path: &Path) -> Result<Option<serde_json::Value>, Error> {
+  let bytes = match fs::read(path) {
+    Ok(bytes) => bytes,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(error) => return Err(Error::with_source(format!("read {}", path.display()), error)),
+  };
   let value: serde_json::Value = serde_json::from_slice(&bytes)
     .map_err(|error| Error::with_source(format!("invalid {}", path.display()), error))?;
   // Old markers are read-only compatible when the executable independently matches.
   if !matches!(value.get("version").and_then(serde_json::Value::as_u64), Some(1 | 2)) {
     return Err(format!("unsupported metadata marker: {}", path.display()).into());
   }
-  Ok(value)
+  Ok(Some(value))
+}
+
+#[cfg(test)]
+fn read_marker(path: &Path) -> Result<serde_json::Value, Error> {
+  read_marker_if_exists(path)?
+    .ok_or_else(|| Error::with_source(format!("read {}", path.display()), std::io::Error::from(std::io::ErrorKind::NotFound)))
+}
+
+fn is_safe_relative_marker_path(relative: &str) -> bool {
+  !relative.is_empty()
+    && !relative.contains('\\')
+    && !relative.contains(':')
+    && !relative.chars().any(char::is_control)
+    && !relative.split('/').any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 fn marker_binary(dist: &Path, value: &serde_json::Value, target: &DistributionTarget) -> Result<Option<PathBuf>, Error> {
   let Some(relative) = value.get("binary").and_then(serde_json::Value::as_str) else { return Err("metadata marker has no binary path".into()); };
   let relative_path = Path::new(relative);
-  if relative.is_empty() || relative.contains('\\') || relative.contains(':')
-    || relative.chars().any(char::is_control)
-    || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-    || relative_path.is_absolute() || relative_path.components().any(|component| !matches!(component, Component::Normal(_)))
+  if !is_safe_relative_marker_path(relative)
+    || relative_path.is_absolute()
+    || relative_path.components().any(|component| !matches!(component, Component::Normal(_)))
   {
     return Err(format!("metadata marker binary path is not a relative normal path: {relative}").into());
   }
@@ -300,15 +363,13 @@ fn relative_marker_path(dist: &Path, binary: &Path) -> Result<String, Error> {
     return Err(format!("branded binary is not a normal relative path: {}", binary.display()).into());
   }
   let relative = relative.to_string_lossy().replace('\\', "/");
-  if relative.is_empty() || relative.contains(':') || relative.chars().any(char::is_control)
-    || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-  {
+  if !is_safe_relative_marker_path(&relative) {
     return Err(format!("branded binary is not a safe relative path: {relative}").into());
   }
   Ok(relative)
 }
 
-fn fingerprint(metadata: &Metadata, target: &DistributionTarget, pe: bool) -> Result<String, Error> {
+pub(crate) fn fingerprint(metadata: &Metadata, target: &DistributionTarget, pe: bool) -> Result<String, Error> {
   let mut hasher = DefaultHasher::new();
   target.platform.hash(&mut hasher);
   target.arch.hash(&mut hasher);
@@ -351,7 +412,6 @@ fn patch_plist(app: &Path, metadata: &Metadata) -> Result<(), Error> {
   }
   if let Some(identifier) = metadata.identifier.as_deref() { plist_string(&plist, "CFBundleIdentifier", identifier)?; }
   if let Some(icon) = metadata.icon.as_deref() {
-    validate_icns(icon)?;
     let destination = app.join("Contents/Resources/app.icns");
     fs::copy(icon, &destination).map_err(|error| Error::with_source(format!("copy {}", destination.display()), error))?;
     plist_string(&plist, "CFBundleIconFile", "app.icns")?;

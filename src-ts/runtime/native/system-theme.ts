@@ -72,7 +72,11 @@ export class SystemTheme {
    * electron 加载这份产物，那里没有真正的 nativeTheme。判据取 `themeSource` 是否存在——
    * 没有它就没有可写的主题源，整类退化为空转，既不读也不订阅。
    */
-  constructor(private readonly nativeTheme: NativeTheme | undefined, private readonly processes: ThemeProcesses = systemProcesses) {
+  constructor(
+    private readonly nativeTheme: NativeTheme | undefined,
+    private readonly processes: ThemeProcesses = systemProcesses,
+    private readonly pollIntervalMs = POLL_INTERVAL_MS,
+  ) {
     this.preference = (nativeTheme?.themeSource ?? 'system') as ThemePreference
   }
 
@@ -87,7 +91,13 @@ export class SystemTheme {
       pending += chunk
       const lines = pending.split('\n')
       pending = lines.pop() ?? ''
-      if ([...lines, pending].some(line => line.includes(PORTAL_SIGNAL))) {
+      let matched = pending.includes(PORTAL_SIGNAL)
+      if (!matched) {
+        for (const line of lines) {
+          if (line.includes(PORTAL_SIGNAL)) { matched = true; break }
+        }
+      }
+      if (matched) {
         pending = ''
         this.sync()
       }
@@ -133,11 +143,7 @@ export class SystemTheme {
       .then(scheme => scheme ?? this.processes.read('gsettings', SETTINGS_READ).then(settingsScheme, () => null))
       .then((scheme) => {
         this.reading = false
-        // 读不到来源时保持原值：CI 与非 GNOME 桌面上 portal/gsettings 都可能是空的，
-        // 此时写 system 会把平台或测试已经设好的真实值覆盖掉。
-        // 只写真正读到的来源。读不到一律不动 themeSource：Linux 上 Electron 自己的系统
-        // 跟随本就是坏的（issue #1509 的起因），我们主动写 system 既救不回主题，还会把
-        // 别人（平台或测试）已经设好的值覆盖掉。
+        // 只写真正读到的来源；读不到时保持原值，避免覆盖平台或测试已经设好的主题源。
         if (!this.disposed && this.preference === 'system' && scheme !== null)
           this.write(scheme)
         if (this.rerun) {
@@ -153,12 +159,10 @@ export class SystemTheme {
       this.timer = undefined
       this.sync()
       this.poll()
-    }, POLL_INTERVAL_MS)
+    }, this.pollIntervalMs)
     this.timer.unref()
   }
 
-  /// 写入前记住是我们自己写的值。外部（平台、测试、其它模块）改过的具体值不能被
-  /// 「跟随系统但读不到来源」覆盖成 system，否则用户看到的主题会被无依据地顶掉。
   private write(target: ThemePreference): void {
     if (!this.followable || this.nativeTheme!.themeSource === target) return
     this.nativeTheme!.themeSource = target

@@ -20,7 +20,7 @@ import type { Window, Windows, WindowMenuItem } from './window'
  * 任何 if/平台判断/状态写入都应该在 Window / Webview / Policies 里，
  * 否则 state 式耦合会从 commands 长回来。
  *
- * 入参形态由线协议决定，只能宽松处理（Params），类型定义在 rpc/table.ts。
+ * 入参形态由线协议决定，只能宽松处理（Params），类型定义在 socket/table.ts。
  */
 export interface CommandContext {
   readonly windows: Windows
@@ -187,17 +187,17 @@ function protocolCommands(ctx: CommandContext): CommandTable {
 }
 
 function appCommands(ctx: CommandContext): CommandTable {
-  const mac = (): boolean => ctx.display.platform === 'darwin'
+  const isMac = ctx.display.platform === 'darwin'
 
   return {
     'app.setMenu': (p) => { ctx.setMenu(p.menu); return null },
-    'app.badgeLabel': (p) => { if (mac()) ctx.app.dock?.setBadge(p.label ?? ''); return null },
+    'app.badgeLabel': (p) => { if (isMac) ctx.app.dock?.setBadge(p.label ?? ''); return null },
     'app.focus': (p) => { ctx.app.focus({ steal: p.steal === true }); return null },
-    'app.show': () => { if (mac()) ctx.app.show(); return null },
-    'app.hide': () => { if (mac()) ctx.app.hide(); return null },
-    'app.activationPolicy': (p) => { if (mac()) ctx.app.setActivationPolicy(p.policy); return null },
+    'app.show': () => { if (isMac) ctx.app.show(); return null },
+    'app.hide': () => { if (isMac) ctx.app.hide(); return null },
+    'app.activationPolicy': (p) => { if (isMac) ctx.app.setActivationPolicy(p.policy); return null },
     'app.dockVisibility': (p) => {
-      if (mac()) {
+      if (isMac) {
         if (p.visible) ctx.app.dock?.show()
         else ctx.app.dock?.hide()
       }

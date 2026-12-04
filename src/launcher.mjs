@@ -9,10 +9,17 @@ if (process.argv.slice(1).some(value => !value.startsWith('-psn_'))) {
 } else {
   app.dock?.hide()
   let host = dirname(dirname(dirname(process.resourcesPath)))
-  while (host !== dirname(host) && !(host.endsWith('.app') && existsSync(join(host, 'Contents', 'Info.plist')))) {
-    host = dirname(host)
+  let found = false
+  while (true) {
+    if (host.endsWith('.app') && existsSync(join(host, 'Contents', 'Info.plist'))) {
+      found = true
+      break
+    }
+    const parent = dirname(host)
+    if (parent === host) break
+    host = parent
   }
-  if (!host.endsWith('.app')) {
+  if (!found) {
     console.error('ELECTRON_HOST_NOT_FOUND: launch the containing application')
     app.exit(1)
   } else {

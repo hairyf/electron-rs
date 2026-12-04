@@ -5,9 +5,9 @@
 #include <cmath>
 #import <objc/runtime.h>
 
-// 窗口第一次成为 key window 时 AppKit 会重算标题栏材质，任何被换过类的内部视图在
-// 该路径上都会取到野指针（macOS 26 崩溃报告 SIGSEGV @ 0x100000000），所以这里只摆
-// 标准按钮和它们的容器 frame，布局方法、视图类都不接管（issue #1461）。
+// When a window first becomes key, AppKit recomputes titlebar materials; swapping
+// internal view classes triggers a wild pointer crash (macOS 26 SIGSEGV @ 0x100000000).
+// Only adjust standard button and container frames without taking over view classes.
 
 @interface DSHWindowButtonInset : NSObject
 @property(nonatomic, weak) NSWindow* window;
@@ -82,8 +82,11 @@ napi_status napi_throw_error(napi_env, const char*, const char*);
 
 namespace {
 napi_value fail(napi_env env, const char* message) {
-  napi_throw_error(env, nullptr, message);
+  napi_throw_error(env, nullptr, message ? message : "AppKit error");
   return nullptr;
+}
+napi_value fail_exception(napi_env env, NSException* exception) {
+  return fail(env, exception.reason.UTF8String);
 }
 napi_value done(napi_env env) {
   napi_value result = nullptr;
@@ -126,33 +129,40 @@ napi_value configure_style(napi_env env, napi_callback_info info) {
       || napi_get_value_bool(env, args[1], &decorated) != 0
       || napi_get_value_string_utf8(env, args[2], style, sizeof(style), &length) != 0
       || length >= sizeof(style)
-      || (strcmp(style, "visible") && strcmp(style, "transparent") && strcmp(style, "overlay"))
       || napi_get_value_bool(env, args[3], &hidden) != 0) {
+    return fail(env, "invalid AppKit style arguments");
+  }
+  const bool is_visible = strcmp(style, "visible") == 0;
+  const bool is_transparent = strcmp(style, "transparent") == 0;
+  const bool is_overlay = strcmp(style, "overlay") == 0;
+  if (!is_visible && !is_transparent && !is_overlay) {
     return fail(env, "invalid AppKit style arguments");
   }
   NSWindow* window = window_for_view(env, args[0]);
   if (!window) return nullptr;
   @try {
-    NSButton* buttons[] = { [window standardWindowButton:NSWindowCloseButton],
-      [window standardWindowButton:NSWindowMiniaturizeButton], [window standardWindowButton:NSWindowZoomButton] };
+    static const NSWindowButton button_types[3] = {
+      NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton
+    };
     bool present[3], enabled[3];
     for (int i = 0; i < 3; ++i) {
-      present[i] = buttons[i] != nil;
-      enabled[i] = buttons[i].enabled;
+      NSButton* button = [window standardWindowButton:button_types[i]];
+      present[i] = button != nil;
+      enabled[i] = button.enabled;
     }
     NSRect frame = window.frame;
     NSWindowStyleMask mask = window.styleMask;
     if (decorated) mask |= NSWindowStyleMaskTitled;
     else mask &= ~NSWindowStyleMaskTitled;
     // Only Overlay extends content behind the title bar; Visible keeps the native caption inset.
-    if (!strcmp(style, "overlay")) mask |= NSWindowStyleMaskFullSizeContentView;
+    if (is_overlay) mask |= NSWindowStyleMaskFullSizeContentView;
     else mask &= ~NSWindowStyleMaskFullSizeContentView;
     window.styleMask = mask;
-    window.titlebarAppearsTransparent = strcmp(style, "visible") != 0;
+    window.titlebarAppearsTransparent = !is_visible;
     window.titleVisibility = hidden ? NSWindowTitleHidden : NSWindowTitleVisible;
     [window setFrame:frame display:YES];
     for (int i = 0; i < 3; ++i) {
-      NSButton* button = [window standardWindowButton:(NSWindowButton)i];
+      NSButton* button = [window standardWindowButton:button_types[i]];
       if (present[i] && button) {
         button.enabled = enabled[i];
         button.hidden = !decorated;
@@ -160,7 +170,7 @@ napi_value configure_style(napi_env env, napi_callback_info info) {
     }
     [window.contentView layoutSubtreeIfNeeded];
     return done(env);
-  } @catch (NSException* exception) { return fail(env, exception.reason.UTF8String); }
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
 napi_value set_maximizable(napi_env env, napi_callback_info info) {
@@ -179,7 +189,7 @@ napi_value set_maximizable(napi_env env, napi_callback_info info) {
     }
     zoom.enabled = maximizable && (window.styleMask & NSWindowStyleMaskResizable) != 0;
     return done(env);
-  } @catch (NSException* exception) { return fail(env, exception.reason.UTF8String); }
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
 napi_value is_maximizable(napi_env env, napi_callback_info info) {
@@ -195,7 +205,7 @@ napi_value is_maximizable(napi_env env, napi_callback_info info) {
     }
     if (napi_get_boolean(env, zoom.enabled, &result) != 0) return fail(env, "cannot read native zoom button state");
     return result;
-  } @catch (NSException* exception) { return fail(env, exception.reason.UTF8String); }
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
 napi_value set_traffic_light_position(napi_env env, napi_callback_info info) {
@@ -229,19 +239,20 @@ napi_value set_traffic_light_position(napi_env env, napi_callback_info info) {
     layout.inset = NSMakePoint(x, y);
     [layout apply];
     return done(env);
-  } @catch (NSException* exception) { return fail(env, exception.reason.UTF8String); }
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
 // AppKit drags a window only from the live press event, and the renderer
-// reaches this adapter one IPC hop after the click, so remember that press.
+// reaches this adapter one IPC hop after the click, so remember that press
+// and clear it on mouse-up to avoid retaining closed windows.
 static NSEvent* lastLeftMouseDown;
 
 static void remember_left_mouse_down() {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+    [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp)
                                           handler:^NSEvent*(NSEvent* event) {
-      lastLeftMouseDown = event;
+      lastLeftMouseDown = event.type == NSEventTypeLeftMouseDown ? event : nil;
       return event;
     }];
   });
@@ -259,7 +270,7 @@ napi_value start_drag(napi_env env, napi_callback_info info) {
   @try {
     [window performWindowDragWithEvent:event];
     return done(env);
-  } @catch (NSException* exception) { return fail(env, exception.reason.UTF8String); }
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
 napi_value is_decorated(napi_env env, napi_callback_info info) {
@@ -283,12 +294,18 @@ napi_value is_decorated(napi_env env, napi_callback_info info) {
 
 extern "C" __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   remember_left_mouse_down();
-  const char* names[] = { "configureStyle", "isDecorated", "setMaximizable", "isMaximizable", "setTrafficLightPosition", "startDrag" };
-  napi_callback callbacks[] = { configure_style, is_decorated, set_maximizable, is_maximizable, set_traffic_light_position, start_drag };
-  for (int i = 0; i < 6; ++i) {
+  const struct { const char* name; napi_callback fn; } bindings[] = {
+    { "configureStyle", configure_style },
+    { "isDecorated", is_decorated },
+    { "setMaximizable", set_maximizable },
+    { "isMaximizable", is_maximizable },
+    { "setTrafficLightPosition", set_traffic_light_position },
+    { "startDrag", start_drag },
+  };
+  for (const auto& binding : bindings) {
     napi_value function = nullptr;
-    if (napi_create_function(env, names[i], static_cast<size_t>(-1), callbacks[i], nullptr, &function) != 0
-        || napi_set_named_property(env, exports, names[i], function) != 0) return nullptr;
+    if (napi_create_function(env, binding.name, static_cast<size_t>(-1), binding.fn, nullptr, &function) != 0
+        || napi_set_named_property(env, exports, binding.name, function) != 0) return nullptr;
   }
   return exports;
 }

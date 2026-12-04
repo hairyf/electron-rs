@@ -32,6 +32,9 @@ function processes(outputs) {
   }
 }
 
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+const TEST_POLL_MS = 25
+
 const { portalScheme, settingsScheme, SystemTheme } = createRequire(import.meta.url)('../../assets/runtime/native/system-theme.cjs')
 
 assert.equal(portalScheme('v u 1\n'), 'dark')
@@ -94,13 +97,13 @@ for (const [raw, expected] of [['v u 1\n', 'dark'], ['v u 2\n', 'light']]) {
 
 {
   const theme = nativeTheme(), bus = processes({ busctl: new Error('no portal'), gsettings: new Error('no dconf') })
-  const system = new SystemTheme(theme, bus)
+  const system = new SystemTheme(theme, bus, TEST_POLL_MS)
   system.start()
-  await sleep(5)
+  await tick()
   assert.deepEqual(theme.writes, [], 'a missing portal and dconf keep the system source without a redundant write')
   bus.watchers[0].onEnd(false)
-  await sleep(2_100)
-  assert.equal(bus.reads.length, 2, 'a busctl that cannot spawn never starts the two-second poll')
+  await sleep(TEST_POLL_MS * 3)
+  assert.equal(bus.reads.length, 2, 'a busctl that cannot spawn never starts the poll')
   system.dispose()
 }
 
@@ -176,15 +179,16 @@ for (const [raw, expected] of [['v u 1\n', 'dark'], ['v u 2\n', 'light']]) {
 
 {
   const theme = nativeTheme(), bus = processes({ busctl: 'v u 1\n' })
-  const system = new SystemTheme(theme, bus)
+  const system = new SystemTheme(theme, bus, TEST_POLL_MS)
   system.start()
-  await sleep(5)
+  await tick()
   bus.watchers[0].onEnd(true)
-  await sleep(2_100)
+  await sleep(TEST_POLL_MS * 3)
   assert.deepEqual(theme.writes, ['dark'], 'the poll re-reads an unchanged portal value without writing')
   system.dispose()
-  await sleep(50)
-  assert.equal(theme.writes.length, 1, 'disposing clears the poll timer')
+  const readsAfterDispose = bus.reads.length
+  await sleep(TEST_POLL_MS * 2)
+  assert.equal(bus.reads.length, readsAfterDispose, 'disposing clears the poll timer')
 }
 
 {

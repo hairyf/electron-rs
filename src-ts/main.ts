@@ -16,7 +16,6 @@ import { Webviews } from './runtime/webview'
 import { menuTemplate, Windows } from './runtime/window'
 import type { WindowMenuItem } from './runtime/window'
 import { arg, noop } from './utils'
-import type { WebContents } from 'electron'
 
 /**
  * 组合根：只描述「谁依赖谁」和「按什么顺序建」，不含任何行为。
@@ -159,12 +158,18 @@ ipcMain.handle('tauri-ipc-fetch', async (event, data) => {
   const webview = webviews.forContents(event.sender.id)
   if (!frame || frame !== event.sender.mainFrame || frame.origin === 'null' || !webview || !webview.acceptsIpc(frame.url)) throw new Error('unknown IPC sender')
   if (!data || typeof data.url !== 'string' || data.method !== 'POST' || !(data.body instanceof Uint8Array)) throw new Error('invalid IPC request')
-  const url = new URL(data.url)
-  if (url.username || url.password || url.port || !((url.protocol === 'ipc:' && url.hostname === 'localhost') || (/^https?:$/.test(url.protocol) && url.hostname === 'ipc.localhost'))) throw new Error('invalid IPC request')
-  const headers = new Headers(data.headers)
-  headers.set('Origin', frame.origin)
-  const response = await protocols.fetchIpc(new Request(url, { method: 'POST', headers, body: data.body }), webview.id, webview.documentGeneration)
-  return { status: response.status, headers: [...response.headers], body: new Uint8Array(await response.arrayBuffer()) }
+  let url: URL
+  try { url = new URL(data.url) } catch { throw new Error('invalid IPC request') }
+  const isIpc = !url.username && !url.password && !url.port && (
+    (url.protocol === 'ipc:' && url.hostname === 'localhost')
+    || ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname === 'ipc.localhost')
+  )
+  if (!isIpc) throw new Error('invalid IPC request')
+  return protocols.fetchIpcRaw(
+    { url, method: 'POST', headers: data.headers, body: data.body, origin: frame.origin },
+    webview.id,
+    webview.documentGeneration,
+  )
 })
 
 ipcMain.on('tauri-ipc', (event, data) => {

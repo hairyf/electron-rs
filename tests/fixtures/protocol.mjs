@@ -1,11 +1,13 @@
 // Native doubles only: Rust checks observations from the real main process code.
-import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { EventEmitter } from 'node:events'
 import { createRuntime } from './runtime-modules.mjs'
 
 const require = createRequire(new URL('../../assets/main.cjs', import.meta.url))
+const csp = "default-src 'none'; frame-src http://isolation-test.localhost"
+
+async function run(scenario) {
 const handlers = new Map()
 const registrations = []
 const requests = []
@@ -13,7 +15,6 @@ const messages = []
 const listeners = new Map()
 const invokeHandlers = new Map()
 const forwarded = []
-const csp = "default-src 'none'; frame-src http://isolation-test.localhost"
 let reply = {
   status: 200,
   headers: { 'Content-Security-Policy': csp, 'Content-Type': 'text/plain' },
@@ -64,7 +65,7 @@ const errorOf = async action => {
   try { await action(); return null } catch (error) { return error.message }
 }
 let result
-switch (process.argv[2]) {
+switch (scenario) {
   case 'http': {
     const virtual = []
     for (const transport of ['http', 'https']) {
@@ -188,6 +189,15 @@ switch (process.argv[2]) {
     }
     break
   }
-  default: throw Error('unknown protocol scenario')
+  default: throw Error(`unknown protocol scenario ${scenario}`)
 }
-process.stdout.write(JSON.stringify(result))
+return result
+}
+
+if (process.argv[2] === '--batch') {
+  const out = {}
+  for (const name of process.argv.slice(3)) out[name] = await run(name)
+  process.stdout.write(JSON.stringify(out))
+} else {
+  process.stdout.write(JSON.stringify(await run(process.argv[2])))
+}

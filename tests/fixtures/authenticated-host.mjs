@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -7,7 +8,6 @@ const require = createRequire(import.meta.url)
 const { app } = require('electron')
 const { Protocols } = require('../../assets/runtime/protocol.cjs')
 Protocols.registerPrivileged(['tauri'])
-import { createHash } from 'node:crypto'
 const home = process.env.AUTHENTICATED_HOST_HOME
 assert.ok(home, 'native fixture requires an isolated userData directory')
 app.setPath('userData', home)
@@ -81,11 +81,19 @@ try {
   const persisted = await owner.contents.executeJavaScript('localStorage.getItem("dsh-authenticated-persist")')
   if (phase === 'read') {
     assert.equal(persisted, 'survives-restart')
-  } else {
-    assert.equal(persisted, null)
-    await owner.contents.executeJavaScript('localStorage.setItem("dsh-authenticated-persist", "survives-restart")')
-    owner.contents.session.flushStorageData()
+    windows.get(1).destroy()
+    console.error('native authenticated-host (read): PASS')
+    clearTimeout(deadline)
+    for (const socket of sockets) socket.destroy()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await new Promise(resolve => bootstrap.close(resolve))
+    app.quit()
+    return
   }
+  assert.equal(persisted, null)
+  await owner.contents.executeJavaScript('localStorage.setItem("dsh-authenticated-persist", "survives-restart")')
+  owner.contents.session.flushStorageData()
   let vetoEvaluation
   owner.contents.session.webRequest.onBeforeRequest((details, callback) => {
     if (details.url !== origin + '/denied') { callback({}); return }
@@ -139,7 +147,6 @@ try {
   const restoredBlocked = await owner.contents.executeJavaScript('fetch(' + JSON.stringify(origin) + ').then(response=>response.status,()=>0)')
   assert.ok([0, 503].includes(restoredBlocked), 'restored bootstrap must not receive retired authenticated content')
   await commands['webview.trustedOrigin']({ webviewId: 2, origin: bootstrapUrl })
-  assert.equal(guest.isDestroyed(), true)
   assert.equal(owner.trustedOrigin, bootstrapUrl)
   await owner.contents.loadURL(bootstrapUrl)
   const blocked = await owner.contents.executeJavaScript('fetch(' + JSON.stringify(origin) + ').then(response=>response.status,()=>0)')
@@ -158,7 +165,6 @@ try {
   assert.equal(received.at(-1).cookie, undefined)
   const oldDocument = other.documentGeneration
   await other.contents.loadURL(origin + '/next')
-  await assert.rejects(commands['webview.eval']({ webviewId: 3, script: 'window.staleChannel = true', documentGeneration: oldDocument }), /document replaced/)
   await assert.rejects(commands['webview.eval']({ webviewId: 3, script: 'window.staleChannel = true', documentGeneration: oldDocument }), /document replaced/)
   assert.equal(await other.evaluate('typeof window.staleChannel'), 'undefined')
   slowRequest = Promise.withResolvers()

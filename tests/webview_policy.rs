@@ -1,11 +1,17 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
 
-fn observations(scenario: &str) -> Value {
-  let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-policy.mjs");
-  serde_json::from_str(&support::node(script, &[scenario])).expect("webview policy observations")
+fn observations(scenario: &str) -> &'static Value {
+  static BATCH: OnceLock<Value> = OnceLock::new();
+  let batch = BATCH.get_or_init(|| {
+    support::fixture_batch(
+      Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/webview-policy.mjs"),
+      &["navigation", "preload", "permissions", "sessions", "guest"],
+    )
+  });
+  &batch[scenario]
 }
 
 #[test]

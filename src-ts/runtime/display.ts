@@ -52,8 +52,14 @@ export function displayAtPoint(source: DisplaySource, x: number, y: number): Dis
 
 export function displayForScale(source: DisplaySource, scaleFactor: number | undefined): Display | undefined {
   if (typeof scaleFactor !== 'number' || !Number.isFinite(scaleFactor) || scaleFactor <= 0) return undefined
-  const matches = source.screen.getAllDisplays().filter((display) => Math.abs(display.scaleFactor - scaleFactor) < 0.001)
-  return matches.length === 1 ? matches[0] : undefined
+  let matched: Display | undefined
+  for (const display of source.screen.getAllDisplays()) {
+    if (Math.abs(display.scaleFactor - scaleFactor) < 0.001) {
+      if (matched) return undefined
+      matched = display
+    }
+  }
+  return matched
 }
 
 export function displayForBounds(source: DisplaySource, bounds: Rectangle, scaleFactor?: number): DisplayInfo {

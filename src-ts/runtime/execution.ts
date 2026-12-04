@@ -19,8 +19,10 @@ export interface ExecutionParams {
 
 export interface ExecutionResult {
   code: number
-  stdout: string
-  stderr: string
+  stdout?: string
+  stderr?: string
+  stdoutBytes?: number
+  stderrBytes?: number
 }
 
 type Stream = 'stdout' | 'stderr'
@@ -28,6 +30,7 @@ type Timer = { kind: 'Timeout' | 'Immediate', handle: NodeJS.Timeout | NodeJS.Im
 type Chunk = { sequence: number, stream: Stream, buffer: Buffer, start: number, end: number }
 type Output = { buffers: Buffer[], length: number, pending?: Chunk }
 const chunkBytes = 32 * 1024
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => (...args: unknown[]) => Promise<unknown>
 const contexts = new AsyncLocalStorage<Execution>()
 const promises = new WeakMap<Promise<unknown>, Execution>()
 const timers = new Map<number, Execution>()
@@ -54,7 +57,9 @@ function acquireMain(): () => void {
         const task = contexts.getStore()
         if (!task) return originals[stream].call(this, chunk, ...args)
         if (typeof chunk !== 'string' && !types.isUint8Array(chunk)) throw new TypeError('stdout/stderr writes require a string or Uint8Array')
-        const data = typeof chunk === 'string' ? Buffer.from(chunk, typeof args[0] === 'string' ? args[0] as BufferEncoding : undefined) : Buffer.from(chunk)
+        const data = typeof chunk === 'string'
+          ? Buffer.from(chunk, typeof args[0] === 'string' ? args[0] as BufferEncoding : undefined)
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
         if (!task.ending && !task.finished) task.output(stream, data)
         const callback = typeof args[0] === 'function' ? args[0] : args[1]
         if (typeof callback === 'function') process.nextTick(callback)
@@ -198,9 +203,22 @@ class Execution {
 
   private flush(): void {
     this.stdout.pending = this.stderr.pending = undefined
-    while (this.pending.length) {
-      const chunks = this.pending.splice(0, 32).map(({ sequence, stream, buffer, start, end }) => ({ sequence, stream, data: buffer.subarray(start, end).toString('base64') }))
+    const total = this.pending.length
+    if (total === 0) return
+    for (let offset = 0; offset < total; offset += 32) {
+      const end = Math.min(offset + 32, total)
+      const chunks = new Array<{ sequence: number; stream: Stream; data: string }>(end - offset)
+      for (let i = offset; i < end; i++) {
+        const entry = this.pending[i]
+        chunks[i - offset] = { sequence: entry.sequence, stream: entry.stream, data: entry.buffer.subarray(entry.start, entry.end).toString('base64') }
+      }
       contexts.exit(() => this.transport.send('command.output', { taskId: this.params.taskId, chunks }))
+    }
+    this.pending.length = 0
+    if (this.params.stream) {
+      // Streamed bytes were already emitted; drop completed slabs so peak JS RAM stays O(chunkBytes).
+      if (this.stdout.buffers.length > 1) this.stdout.buffers.splice(0, this.stdout.buffers.length - 1)
+      if (this.stderr.buffers.length > 1) this.stderr.buffers.splice(0, this.stderr.buffers.length - 1)
     }
   }
 
@@ -211,7 +229,6 @@ class Execution {
       exitCode: { get: () => this.code, set: (code: unknown) => { this.code = exitCode(code) } },
     }) as NodeJS.Process
     const scriptRequire = Object.assign((id: string) => id === 'process' || id === 'node:process' ? facade : requireScript(id), requireScript)
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
     contexts.run(this, () => {
       void Promise.resolve().then(() => {
         if (this.finished) return
@@ -275,7 +292,15 @@ class Execution {
       this.flush()
       if (this.failure) throw this.failure
       const code = process.platform === 'win32' ? (this.code | 0) : (this.code & 255)
-      this.resolve({ code, stdout: Buffer.concat(this.stdout.buffers, this.stdout.length).toString('base64'), stderr: Buffer.concat(this.stderr.buffers, this.stderr.length).toString('base64') })
+      if (this.params.stream) {
+        this.resolve({ code, stdoutBytes: this.stdout.length, stderrBytes: this.stderr.length })
+      } else {
+        this.resolve({
+          code,
+          stdout: Buffer.concat(this.stdout.buffers, this.stdout.length).toString('base64'),
+          stderr: Buffer.concat(this.stderr.buffers, this.stderr.length).toString('base64'),
+        })
+      }
     } catch (error) { this.reject(error instanceof Error ? error : new Error(message(error))) }
   }
 }
@@ -284,7 +309,6 @@ class Execution {
 export class Executions {
   private readonly jobs = new Map<string, Execution>()
   private closed = false
-  private releaseMain?: () => void
   private closing?: Promise<void>
 
   constructor(private readonly transport: ExecutionTransport) {
@@ -298,17 +322,17 @@ export class Executions {
     const maxOutputBytes = p.maxOutputBytes === undefined ? 16 * 1024 * 1024 : p.maxOutputBytes
     if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1 || maxOutputBytes > 256 * 1024 * 1024) throw new TypeError('invalid command maxOutputBytes (expected 1..268435456)')
     if (this.jobs.has(p.taskId)) throw new Error(`command task already exists: ${p.taskId}`)
-    this.releaseMain ??= acquireMain()
+    const release = acquireMain()
     const task = new Execution({ ...p, timeoutMs: p.timeoutMs ?? null, maxOutputBytes, stream: p.stream ?? false } as ExecutionParams, this.transport)
     this.jobs.set(p.taskId, task)
     contexts.exit(() => task.start())
-    try { return await task.done } finally { this.jobs.delete(task.params.taskId) }
+    try { return await task.done } finally { this.jobs.delete(task.params.taskId); release() }
   }
 
   cancel(input: unknown): null {
     const p = input as { taskId?: unknown } | null
-    if (!p || typeof p.taskId !== 'string' || !p.taskId.trim()) throw new TypeError('invalid command.cancel taskId')
-    this.jobs.get(p.taskId)?.stop(130)
+    if (!p || typeof p !== 'string' && (!p || typeof p.taskId !== 'string' || !p.taskId.trim())) throw new TypeError('invalid command.cancel taskId')
+    this.jobs.get(p.taskId as string)?.stop(130)
     return null
   }
 
@@ -317,8 +341,6 @@ export class Executions {
     this.closed = true
     const jobs = [...this.jobs.values()]
     for (const task of jobs) task.stop(130)
-    this.releaseMain?.()
-    this.releaseMain = undefined
     this.closing = Promise.allSettled(jobs.map((task) => task.done)).then(() => {})
     return this.closing
   }

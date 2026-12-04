@@ -1,7 +1,26 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
+
+fn observe(scenario: &str) -> &'static Value {
+    static BATCH: OnceLock<Value> = OnceLock::new();
+    let batch = BATCH.get_or_init(|| {
+        support::fixture_batch(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
+            &[
+                "ordering",
+                "denial-and-failure",
+                "publication-errors",
+                "invalid-destinations",
+                "destruction",
+                "timeout",
+                "staging-error",
+            ],
+        )
+    });
+    &batch[scenario]
+}
 
 fn assert_cleanup_options(observed: &Value, count: usize) {
     let options = observed["cleanupOptions"].as_array().unwrap();
@@ -13,11 +32,7 @@ fn assert_cleanup_options(observed: &Value, count: usize) {
 
 #[test]
 fn completion_and_first_host_decision_join_in_either_order() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["ordering"],
-    ))
-    .unwrap();
+    let observed = observe("ordering");
 
     assert_eq!(observed["distinctStages"], true);
     assert_eq!(observed["suggestedDestination"], "suggested.bin");
@@ -66,11 +81,7 @@ fn completion_and_first_host_decision_join_in_either_order() {
 
 #[test]
 fn denial_and_unsuccessful_done_clean_staging_without_duplicate_results() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["denial-and-failure"],
-    ))
-    .unwrap();
+    let observed = observe("denial-and-failure");
 
     let failure = json!({ "webviewId": 70, "url": "https://download.invalid/file", "path": null, "success": false });
     assert_eq!(
@@ -104,11 +115,7 @@ fn denial_and_unsuccessful_done_clean_staging_without_duplicate_results() {
 
 #[test]
 fn exclusive_publication_preserves_existing_data_and_recoverable_staged_bytes() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["publication-errors"],
-    ))
-    .unwrap();
+    let observed = observe("publication-errors");
 
     let failure = json!({ "webviewId": 70, "url": "https://download.invalid/file", "path": null, "success": false });
     assert_eq!(
@@ -140,11 +147,7 @@ fn exclusive_publication_preserves_existing_data_and_recoverable_staged_bytes() 
 
 #[test]
 fn empty_non_string_and_nul_destinations_are_rejected_and_cleaned() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["invalid-destinations"],
-    ))
-    .unwrap();
+    let observed = observe("invalid-destinations");
 
     let failure = json!({ "webviewId": 70, "url": "https://download.invalid/file", "path": null, "success": false });
     assert_eq!(
@@ -169,11 +172,7 @@ fn empty_non_string_and_nul_destinations_are_rejected_and_cleaned() {
 
 #[test]
 fn webview_destruction_cleans_pending_completed_and_late_cancelled_downloads() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["destruction"],
-    ))
-    .unwrap();
+    let observed = observe("destruction");
 
     let failure = json!({ "webviewId": 70, "url": "https://download.invalid/file", "path": null, "success": false });
     assert_eq!(
@@ -199,11 +198,7 @@ fn webview_destruction_cleans_pending_completed_and_late_cancelled_downloads() {
 
 #[test]
 fn host_timeout_cleans_completed_download_and_ignores_late_acceptance() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["timeout"],
-    ))
-    .unwrap();
+    let observed = observe("timeout");
 
     assert_eq!(observed["pendingBeforeTimeout"], 1);
     assert_eq!(observed["finishedBeforeTimeout"], 0);
@@ -227,11 +222,7 @@ fn host_timeout_cleans_completed_download_and_ignores_late_acceptance() {
 
 #[test]
 fn staging_failure_prevents_native_download_and_leaves_no_pending_request() {
-    let observed: Value = serde_json::from_str(&support::node(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/download.mjs"),
-        &["staging-error"],
-    ))
-    .unwrap();
+    let observed = observe("staging-error");
 
     assert_eq!(observed["prevented"], true);
     assert_eq!(

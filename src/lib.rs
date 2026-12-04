@@ -12,8 +12,9 @@ pub mod rpc;
 #[cfg(windows)]
 mod pe;
 
-use std::{fs, io, path::{Path, PathBuf}, process::{Command as ProcessCommand}};
+use std::{fs, io, path::{Path, PathBuf}, process::Command as ProcessCommand};
 use acquisition::DistributionTarget;
+pub use acquisition::{arch, executable, platform};
 pub use command::{Command, CommandChunk, OutputStream};
 pub use ipc::{Electron, Event, RpcRequest};
 pub use rpc::{app::SetTheme, Theme};
@@ -32,15 +33,8 @@ pub struct PreparedDistribution {
   pub cleanup_warning: Option<Error>,
 }
 
-/// Default Electron release used by the Tauri runtime.
+/// Default Electron release version.
 pub const DEFAULT_VERSION: &str = "44.7.0";
-
-/// Target platform name used in Electron release archives.
-pub fn platform() -> String { acquisition::platform() }
-/// Target architecture name used in Electron release archives.
-pub fn arch() -> String { acquisition::arch() }
-/// Stock executable path relative to an Electron distribution.
-pub fn executable() -> String { acquisition::executable() }
 
 /// Identity applied to an application-owned copy, never the shared download.
 #[derive(Debug, Clone, Default)]
@@ -94,11 +88,7 @@ impl ElectronBuilder {
   pub fn pe(mut self, enabled: bool) -> Self { self.pe = Some(enabled); self }
 
   fn pe_enabled(&self) -> bool {
-    self.pe.unwrap_or_else(|| match std::env::var("PROFILE").as_deref() {
-      Ok("debug") => false,
-      Ok("release") => true,
-      _ => !cfg!(debug_assertions),
-    })
+    pe_enabled_for(self.pe, std::env::var("PROFILE").ok().as_deref())
   }
 
   /// Prepare and publish a private distribution and its embedded scripts.
@@ -114,6 +104,7 @@ impl ElectronBuilder {
     let pe = self.pe_enabled();
     let metadata = &self.metadata;
     metadata::validate_for(metadata, &target, pe)?;
+    let fp = metadata::fingerprint(metadata, &target, pe)?;
     let output = acquisition::output_directory(self.output.as_deref(), &target)?;
     let parent = output.parent().ok_or("Electron output has no parent")?;
     fs::create_dir_all(parent).map_err(|error| Error::with_source(format!("create {}", parent.display()), error))?;
@@ -122,7 +113,7 @@ impl ElectronBuilder {
       .map_err(|error| Error::with_source(format!("resolve {}", parent.display()), error))?
       .join(output.file_name().ok_or("Electron output has no directory name")?);
     let existing = compatible_distribution(&output, &self.version, &target).is_ok();
-    let reusable = existing && metadata::matches(&output, metadata, &target, &self.version, pe)?;
+    let reusable = existing && metadata::matches_with_fingerprint(&output, metadata, &target, &self.version, pe, &fp)?;
     if reusable && assets_match(&output, &target) {
       let binary = metadata::binary_for(&output, None, &target)?;
       return Ok(PreparedDistribution { directory: output, binary, cleanup_warning: None });
@@ -135,34 +126,39 @@ impl ElectronBuilder {
       let cwd = std::env::current_dir().map_err(|error| Error::with_source("resolve current directory", error))?;
       if let Some(path) = acquisition::local_install(&cwd, &target) { candidates.push(path); }
       // Stock output can seed metadata changes, including enabling native branding.
-      if existing && metadata::is_stock(&output, &target)? { candidates.push(output.clone()); }
+      let output_is_stock = existing && metadata::is_stock(&output, &target)?;
+      if output_is_stock { candidates.push(output.clone()); }
       if let Some(path) = acquisition::cached_dist(&self.version, &target) { candidates.push(path); }
       let mut source = None;
       for path in candidates {
+        if output_is_stock && path == output {
+          source = Some(output.clone());
+          break;
+        }
         let Ok(dir) = compatible_distribution(&path, &self.version, &target) else { continue };
-        if metadata::is_stock(&dir, &target)? || metadata::matches(&dir, metadata, &target, &self.version, pe)? {
+        if metadata::is_stock(&dir, &target)? || metadata::matches_with_fingerprint(&dir, metadata, &target, &self.version, pe, &fp)? {
           source = Some(dir);
           break;
         }
       }
-      match source { Some(source) => source, None => acquisition::download(&self.version, &target)? }
+      match source {
+        Some(source) => source,
+        None => acquisition::download(&self.version, &target)?,
+      }
     };
-    if !metadata::is_stock(&source, &target)? && !metadata::matches(&source, metadata, &target, &self.version, pe)? {
-      return Err(format!("Electron source {} has incompatible branding; supply a stock distribution", source.display()).into());
-    }
     let source = fs::canonicalize(&source)
       .map_err(|error| Error::with_source(format!("resolve {}", source.display()), error))?;
     if source != canonical_output && (source.starts_with(&canonical_output) || canonical_output.starts_with(&source)) {
       return Err("Electron source and output must not contain each other".into());
     }
 
-    // ponytail: one builder per output; use separate outputs for concurrent builds.
+    // One writer owns each output; use separate outputs for concurrent builds.
     let stage = acquisition::stage_directory(&output, "stage")?;
     let result = (|| {
       acquisition::copy_dir(&source, &stage)?;
       write_assets(&stage)?;
       compile_native_assets(&stage, &target)?;
-      metadata::apply(&stage, metadata, &target, &self.version, pe)?;
+      metadata::apply_validated(&stage, metadata, &target, &self.version, pe, &fp)?;
       let version_path = stage.join(".electron-rs-version");
       fs::write(&version_path, &self.version)
         .map_err(|error| Error::with_source(format!("write {}", version_path.display()), error))?;
@@ -173,8 +169,8 @@ impl ElectronBuilder {
       // No fallible preparation remains after the directory rename commits.
       let cleanup_warning = match acquisition::replace_directory(&stage, &output) {
         Ok(warning) => warning,
-        // ponytail: one output, several builds; a complete one published by another build is reusable.
-        Err(error) if metadata::matches(&output, metadata, &target, &self.version, pe).unwrap_or(false) && assets_match(&output, &target) => Some(error),
+        // If another build concurrently published a complete matching output, reuse it.
+        Err(error) if metadata::matches_with_fingerprint(&output, metadata, &target, &self.version, pe, &fp).unwrap_or(false) && assets_match(&output, &target) => Some(error),
         Err(error) => return Err(error),
       };
       Ok(PreparedDistribution { directory: output, binary, cleanup_warning })
@@ -267,6 +263,25 @@ macro_rules! electron_binary {
   }};
 }
 
+fn pe_enabled_for(explicit: Option<bool>, profile: Option<&str>) -> bool {
+  explicit.unwrap_or_else(|| match profile {
+    Some("debug") => false,
+    Some("release") => true,
+    _ => !cfg!(debug_assertions),
+  })
+}
+
+fn base_command(binary: &Path) -> tokio::process::Command {
+  let mut command = tokio::process::Command::new(binary);
+  command
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+  #[cfg(windows)]
+  command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+  command
+}
+
 /// Build a command that runs an Electron binary in Node mode.
 ///
 /// The returned command already carries `ELECTRON_RUN_AS_NODE=1`, piped
@@ -274,14 +289,8 @@ macro_rules! electron_binary {
 /// working directory and environment it needs, then spawns. Requires a Tokio
 /// runtime with I/O enabled.
 pub fn node(binary: impl AsRef<Path>) -> tokio::process::Command {
-  let mut command = tokio::process::Command::new(binary.as_ref());
-  command.env("ELECTRON_RUN_AS_NODE", "1")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
-  #[cfg(windows)]
-  command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+  let mut command = base_command(binary.as_ref());
+  command.env("ELECTRON_RUN_AS_NODE", "1").kill_on_drop(true);
   command
 }
 
@@ -292,13 +301,8 @@ pub fn node(binary: impl AsRef<Path>) -> tokio::process::Command {
 /// await its output. It deliberately keeps the workspace directory and the
 /// inherited environment; chain both when the child needs its own.
 pub fn electron(binary: impl AsRef<Path>) -> tokio::process::Command {
-  let mut command = tokio::process::Command::new(binary.as_ref());
-  command.env_remove("ELECTRON_RUN_AS_NODE")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-  #[cfg(windows)]
-  command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+  let mut command = base_command(binary.as_ref());
+  command.env_remove("ELECTRON_RUN_AS_NODE");
   command
 }
 
@@ -361,7 +365,11 @@ fn write_assets(dir: &Path) -> Result<(), Error> {
         if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_symlink()) {
           fs::remove_file(&directory).map_err(|error| Error::with_source(format!("remove asset directory link {}", directory.display()), error))?;
         }
-        fs::create_dir_all(&directory).map_err(|error| Error::with_source(format!("create {}", directory.display()), error))?;
+        match fs::create_dir(&directory) {
+          Ok(()) => {}
+          Err(error) if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+          Err(error) => return Err(Error::with_source(format!("create {}", directory.display()), error)),
+        }
       }
     }
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
@@ -403,42 +411,53 @@ fn compile_native_assets(dir: &Path, target: &DistributionTarget) -> Result<(), 
 mod tests {
   use super::*;
 
+  struct TempDir(PathBuf);
+
+  impl TempDir {
+    fn new(prefix: &str) -> Self {
+      Self(acquisition::unique_sibling(&Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(prefix), "test"))
+    }
+    fn path(&self) -> &Path { &self.0 }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+  }
+
+  fn write_stock_source(root: &Path, target: &DistributionTarget) -> (PathBuf, PathBuf, Vec<u8>) {
+    let source = root.join("source");
+    let stock = source.join(target.executable());
+    let bytes = acquisition::test_binary(target);
+    fs::create_dir_all(stock.parent().unwrap()).unwrap();
+    fs::write(&stock, &bytes).unwrap();
+    fs::write(source.join("version"), DEFAULT_VERSION).unwrap();
+    (source, stock, bytes)
+  }
+
   #[test]
   fn builder_pe_respects_consumer_profile_and_explicit_overrides() {
-    const WORKER: &str = "ELECTRON_RS_PE_PROFILE_TEST";
-    if let Ok(expected) = std::env::var(WORKER) {
-      let builder = ElectronBuilder::new(DEFAULT_VERSION);
-      assert_eq!(builder.pe_enabled(), expected == "true");
-      for enabled in [false, true] {
-        assert_eq!(builder.clone().pe(enabled).app_name("My App").metadata(Metadata::default()).pe_enabled(), enabled);
-        assert_eq!(builder.clone().app_name("My App").pe(enabled).pe_enabled(), enabled);
-      }
-      return;
-    }
     for (profile, expected) in [(Some("debug"), false), (Some("release"), true), (None, !cfg!(debug_assertions)), (Some("custom"), !cfg!(debug_assertions))] {
-      let mut command = ProcessCommand::new(std::env::current_exe().unwrap());
-      command.args(["--exact", "tests::builder_pe_respects_consumer_profile_and_explicit_overrides", "--nocapture"])
-        .env(WORKER, expected.to_string());
-      match profile { Some(profile) => { command.env("PROFILE", profile); }, None => { command.env_remove("PROFILE"); } }
-      let output = command.output().unwrap();
-      assert!(output.status.success(), "profile {profile:?}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+      assert_eq!(pe_enabled_for(None, profile), expected);
+      for enabled in [false, true] {
+        assert_eq!(pe_enabled_for(Some(enabled), profile), enabled);
+      }
+    }
+    let builder = ElectronBuilder::new(DEFAULT_VERSION);
+    for enabled in [false, true] {
+      assert_eq!(builder.clone().pe(enabled).app_name("My App").metadata(Metadata::default()).pe_enabled(), enabled);
+      assert_eq!(builder.clone().app_name("My App").pe(enabled).pe_enabled(), enabled);
     }
   }
 
   #[test]
   fn pe_false_restores_stock_bytes_and_preserves_runtime_identity() {
-    let root = acquisition::unique_sibling(&Path::new(env!("CARGO_MANIFEST_DIR")).join("target/electron-pe"), "test");
-    let source = root.join("source");
-    let output = root.join("output");
+    let root = TempDir::new("electron-pe");
     let target = DistributionTarget::current().unwrap();
-    let stock = source.join(target.executable());
-    let bytes = acquisition::test_binary(&target);
-    fs::create_dir_all(stock.parent().unwrap()).unwrap();
-    fs::write(&stock, &bytes).unwrap();
-    fs::write(source.join("version"), DEFAULT_VERSION).unwrap();
+    let (source, stock, bytes) = write_stock_source(root.path(), &target);
+    let output = root.path().join("output");
     let builder = ElectronBuilder::new(DEFAULT_VERSION).path(&source).output(&output).pe(false)
-      .app_name("My App").identifier("com.example.app").icon(root.join("missing.ico"))
-      .host_executable(root.join("missing.exe"));
+      .app_name("My App").identifier("com.example.app").icon(root.path().join("missing.ico"))
+      .host_executable(root.path().join("missing.exe"));
     let prepared = builder.build().unwrap();
     assert_eq!(prepared.binary, output.join(target.executable()));
     assert_eq!(builder.binary().unwrap(), prepared.binary);
@@ -479,21 +498,14 @@ mod tests {
     let marker: serde_json::Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
     assert_eq!(marker["appName"], "Another App");
     assert_eq!(fs::read(stock).unwrap(), bytes);
-    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]
   fn builder_refreshes_assets_and_resolves_the_existing_resource_mapping() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/electron-builder");
-    let root = acquisition::unique_sibling(&root, "test");
-    let source = root.join("source");
-    let output = root.join("runtime").join(format!("{}-{}", platform(), arch()));
+    let root = TempDir::new("electron-builder");
     let target = DistributionTarget::current().unwrap();
-    let binary = source.join(target.executable());
-    fs::create_dir_all(binary.parent().unwrap())
-      .unwrap_or_else(|error| panic!("create fixture {}: {error}", binary.display()));
-    fs::write(&binary, acquisition::test_binary(&target)).unwrap();
-    fs::write(source.join("version"), DEFAULT_VERSION).unwrap();
+    let (source, _, _) = write_stock_source(root.path(), &target);
+    let output = root.path().join("runtime").join(format!("{}-{}", platform(), arch()));
     let builder = ElectronBuilder::new(DEFAULT_VERSION).path(&source).output(&output);
     let prepared = builder.build().unwrap();
     assert_eq!(prepared.directory, output);
@@ -516,22 +528,17 @@ mod tests {
     for (name, bytes) in ASSETS {
       assert_eq!(fs::read(output.join(name)).unwrap(), *bytes, "staged asset {name}");
     }
-    assert_eq!(electron_binary(root.join("runtime")).unwrap(), builder.binary().unwrap());
-    assert!(electron_binary(root.join("missing")).is_err());
+    assert_eq!(electron_binary(root.path().join("runtime")).unwrap(), builder.binary().unwrap());
+    assert!(electron_binary(root.path().join("missing")).is_err());
     assert!(validate_version("../escape").is_err());
-    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]
   fn failed_asset_repair_leaves_the_old_distribution_unchanged() {
-    let root = acquisition::unique_sibling(&Path::new(env!("CARGO_MANIFEST_DIR")).join("target/electron-repair"), "test");
+    let root = TempDir::new("electron-repair");
     let target = DistributionTarget::current().unwrap();
-    let source = root.join("source");
-    let binary = source.join(target.executable());
-    fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    fs::write(&binary, acquisition::test_binary(&target)).unwrap();
-    fs::write(source.join("version"), DEFAULT_VERSION).unwrap();
-    let output = root.join("output");
+    let (source, _, _) = write_stock_source(root.path(), &target);
+    let output = root.path().join("output");
     let builder = ElectronBuilder::new(DEFAULT_VERSION).path(&source).output(&output);
     builder.build().unwrap();
     fs::write(output.join("main.cjs"), b"old script").unwrap();
@@ -546,26 +553,24 @@ mod tests {
     assert!(output.join("preload.cjs").is_dir());
     assert_eq!(fs::read(output.join("electron-rs.json")).unwrap(), marker);
     assert_eq!(fs::read(output.join(target.executable())).unwrap(), binary);
-    fs::remove_dir_all(root).unwrap();
   }
 
   #[test]
   fn distribution_identity_rejects_unknown_and_mismatched_sources() {
-    let root = acquisition::unique_sibling(&Path::new(env!("CARGO_MANIFEST_DIR")).join("target/electron-identity"), "test");
+    let root = TempDir::new("electron-identity");
     let target = DistributionTarget::from_triple("x86_64-unknown-linux-gnu").unwrap();
     let other = DistributionTarget::from_triple("aarch64-unknown-linux-gnu").unwrap();
-    fs::create_dir_all(&root).unwrap();
-    let binary = root.join(target.executable());
+    fs::create_dir_all(root.path()).unwrap();
+    let binary = root.path().join(target.executable());
     fs::write(&binary, acquisition::test_binary(&target)).unwrap();
-    assert!(compatible_distribution(&root, DEFAULT_VERSION, &target).is_err());
-    fs::write(root.join("version"), DEFAULT_VERSION).unwrap();
-    assert_eq!(compatible_distribution(&root, DEFAULT_VERSION, &target).unwrap(), root);
+    assert!(compatible_distribution(root.path(), DEFAULT_VERSION, &target).is_err());
+    fs::write(root.path().join("version"), DEFAULT_VERSION).unwrap();
+    assert_eq!(compatible_distribution(root.path(), DEFAULT_VERSION, &target).unwrap(), root.path());
     fs::write(&binary, acquisition::test_binary(&other)).unwrap();
-    assert!(compatible_distribution(&root, DEFAULT_VERSION, &target).is_err());
+    assert!(compatible_distribution(root.path(), DEFAULT_VERSION, &target).is_err());
     fs::write(&binary, acquisition::test_binary(&target)).unwrap();
-    fs::write(root.join(".electron-rs-version"), "44.0.0").unwrap();
-    assert!(compatible_distribution(&root, DEFAULT_VERSION, &target).is_err());
-    fs::remove_dir_all(root).unwrap();
+    fs::write(root.path().join(".electron-rs-version"), "44.0.0").unwrap();
+    assert!(compatible_distribution(root.path(), DEFAULT_VERSION, &target).is_err());
   }
 
   #[test]

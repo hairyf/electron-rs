@@ -3,6 +3,7 @@ import { documentOrigin } from './origin'
 import { Menu } from 'electron'
 import type { ContextMenuParams, Cookie, Event, Input, MenuItemConstructorOptions, Rectangle, WebContents, WebContentsView } from 'electron'
 import { cssColor, type Window } from './window'
+import { compactObject } from '../utils'
 
 export interface WebviewPolicy { navigation?: boolean; download?: boolean; permission?: boolean }
 export interface WebviewBoundsInput { position?: { x: number; y: number; physical?: boolean }; size?: { width: number; height: number; physical?: boolean }; physical?: boolean }
@@ -148,7 +149,10 @@ export class Webview extends EventEmitter<WebviewEvents> {
   acceptsIpc(url: string): boolean {
     const origin = this.authenticatedOrigin ?? (this.browserHost ? this.trustedOrigin : this.config.ipcOrigin)
     if (typeof origin !== 'string') return true
-    try { return documentOrigin(url) !== 'null' && documentOrigin(url) === origin } catch { return false }
+    try {
+      const actual = documentOrigin(url)
+      return actual !== 'null' && actual === origin
+    } catch { return false }
   }
   private bindEvents(): void {
     const c = this.contents
@@ -176,7 +180,7 @@ export class Webview extends EventEmitter<WebviewEvents> {
     if (this.attached) this.detach()
     this.main = Boolean(options.main)
     this.nativePopup = this.main && options.navigate === false
-    const config = { ...this.owner.configuration, ...Object.fromEntries(Object.entries(this.config).filter(([, value]) => value != null)) }
+    const config = { ...this.owner.configuration, ...compactObject(this.config) }
     const view = this.view!
     view.setBackgroundColor(cssColor(config.backgroundColor) ?? (config.transparent ? '#00000000' : '#ffffff'))
     if (config.userAgent != null) this.contents.setUserAgent(String(config.userAgent))
@@ -267,11 +271,14 @@ export class Webview extends EventEmitter<WebviewEvents> {
   }
   snapshot(): WebviewSnapshot {
     const scaleFactor = this.owner.scale, contentBounds = this.owner.native.getContentBounds()
-    if (this.adopted) return { scaleFactor, bounds: this.physical(contentBounds, scaleFactor), contentBounds: this.physical(contentBounds, scaleFactor), visible: !this.owner.destroyed && !this.contents.isDestroyed() }
-    const c = this.view as NativeView; return { scaleFactor, bounds: this.physical(this.view!.getBounds(), scaleFactor), contentBounds: this.physical(contentBounds, scaleFactor), visible: !this.owner.destroyed && this.owner.native.isVisible() && (c.getVisible?.() ?? true) } }
+    const physicalContent = this.physical(contentBounds, scaleFactor)
+    if (this.adopted) return { scaleFactor, bounds: physicalContent, contentBounds: physicalContent, visible: !this.owner.destroyed && !this.contents.isDestroyed() }
+    const c = this.view as NativeView
+    return { scaleFactor, bounds: this.physical(this.view!.getBounds(), scaleFactor), contentBounds: physicalContent, visible: !this.owner.destroyed && this.owner.native.isVisible() && (c.getVisible?.() ?? true) }
+  }
   private physical(rect: Rectangle, scale: number): Rectangle { return { x: Math.round(rect.x * scale), y: Math.round(rect.y * scale), width: Math.round(rect.width * scale), height: Math.round(rect.height * scale) } }
   private setNativeBounds(bounds: Rectangle): void {
-    if (!Object.values(bounds).every(Number.isFinite) || bounds.width < 0 || bounds.height < 0) throw new Error('invalid child webview bounds')
+    if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y) || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) || bounds.width < 0 || bounds.height < 0) throw new Error('invalid child webview bounds')
     const parent = this.owner.native.getContentBounds(), previous = this.reference
     // 父窗口已换尺寸却把上一轮几何原样写回（Linux X11 最大化时前端仍拿到旧矩形）：
     // 过期写入若按新父尺寸重建基线，比例被压成 1:1，子视图永远停在旧尺寸。保留旧
@@ -392,7 +399,7 @@ export class Webview extends EventEmitter<WebviewEvents> {
     if (this.adopted) throw new Error('a <webview> guest follows its parent document')
     const previousOwner = this.owner, previous = this.view!.getBounds(), reference = this.reference
     const ratio = previousOwner.scale / destination.scale
-    const bounds = Object.fromEntries(Object.entries(previous).map(([key, value]) => [key, Math.round(value * ratio)])) as unknown as Rectangle
+    const bounds = this.physical(previous, ratio)
     previousOwner.native.contentView.removeChildView(this.view!)
     try {
       destination.native.contentView.addChildView(this.view!)
@@ -418,7 +425,6 @@ export class Webview extends EventEmitter<WebviewEvents> {
     this.syncOwnerState()
     this.emit('reparented', previousOwner)
   }
-  setPolicy(policy: WebviewPolicy | undefined): void { this.policy = policy }
 }
 
 export class Webviews {
@@ -427,23 +433,39 @@ export class Webviews {
     if (this.byId.has(webview.id)) throw new Error(`duplicate webview ${webview.id}`)
     this.byId.set(webview.id, webview)
     this.byContents.set(webview.contentsId, webview)
-    webview.on('reparented', () => webview.setMain(!this.of(webview.window).some((other) => other !== webview && other.isMain)))
+    webview.on('reparented', () => {
+      let hasMain = false
+      for (const other of this.byId.values()) {
+        if (other.window === webview.window && other !== webview && other.isMain) { hasMain = true; break }
+      }
+      webview.setMain(!hasMain)
+    })
   }
   get(id: number): Webview { const result = this.byId.get(id); if (!result || result.window.destroyed || result.contents.isDestroyed()) throw new Error(`unknown webview ${id}`); return result }
   peek(id: number): Webview | undefined { return this.byId.get(id) }
   forContents(contentsId: number): Webview | undefined { return this.byContents.get(contentsId) }
-  of(window: Window): Webview[] { return [...this.byId.values()].filter((webview) => webview.window === window) }
+  of(window: Window): Webview[] {
+    const result: Webview[] = []
+    for (const webview of this.byId.values()) if (webview.window === window) result.push(webview)
+    return result
+  }
   // issue #1527：主界面永远不是回退目标，命令只交给同窗口里有历史的子页面；没有目标就吞掉。
   dispatchAppCommand(window: Window, command: string): void {
     const backward = command === 'browser-backward'
     if (!backward && command !== 'browser-forward') return
-    const target = this.of(window).find((webview) => !webview.isMain && !webview.contents.isDestroyed()
-      && (backward ? webview.canGoBack() : webview.canGoForward()))
-    if (!target) return
-    if (backward) target.goBack()
-    else target.goForward()
+    for (const webview of this.byId.values()) {
+      if (webview.window !== window || webview.isMain || webview.contents.isDestroyed()) continue
+      if (backward ? webview.canGoBack() : webview.canGoForward()) {
+        if (backward) webview.goBack()
+        else webview.goForward()
+        return
+      }
+    }
   }
-  main(window: Window): Webview | undefined { return this.of(window).find((webview) => webview.isMain) }
+  main(window: Window): Webview | undefined {
+    for (const webview of this.byId.values()) if (webview.window === window && webview.isMain) return webview
+    return undefined
+  }
   all(): Webview[] { return [...this.byId.values()] }
   delete(id: number): void { const webview = this.byId.get(id); if (!webview) return; this.byId.delete(id); this.byContents.delete(webview.contentsId) }
   clear(): void { this.byId.clear(); this.byContents.clear() }
