@@ -9,7 +9,7 @@ import type { Policies, PopupPlan } from './policy'
 import type { Protocols } from './protocol'
 import type { Transport } from '../socket/transport'
 import { Webview, type WebviewInit, type Webviews } from './webview'
-import { Window, normalizeConstraint, cssColor, type SizeConstraints, type ConstraintInput, type WindowConfig, type WindowEnvironment, type Windows } from './window'
+import { Window, normalizeConstraint, normalizeVibrancy, normalizeVisualEffectState, cssColor, type SizeConstraints, type ConstraintInput, type WindowConfig, type WindowEnvironment, type Windows } from './window'
 import { compactObject } from '../utils'
 
 export interface WindowFactory {
@@ -232,6 +232,8 @@ export class Factory implements WindowFactory {
     } else if (typeof params.icon === 'string') icon = params.icon.replace(/^\\\\\?\\/, '')
     const style = String(config.titleBarStyle ?? 'visible').toLowerCase()
     if (!['visible', 'transparent', 'overlay'].includes(style)) throw new Error('invalid title bar style')
+    const vibrancy = normalizeVibrancy(config.vibrancy)
+    const visualEffectState = normalizeVisualEffectState(config.visualEffectState)
     const webview = params.webview ?? {}
     const pageConfig = { ...config, ...compactObject(webview) } as WindowConfig
     const color = cssColor(config.backgroundColor)
@@ -257,6 +259,8 @@ export class Factory implements WindowFactory {
       acceptFirstMouse: pageConfig.acceptFirstMouse === true,
       ...(config.titleBarOverlay ? { titleBarOverlay: true } : {}),
       ...(typeof config.tabbingIdentifier === 'string' ? { tabbingIdentifier: config.tabbingIdentifier } : {}),
+      ...(process.platform === 'darwin' && vibrancy ? { vibrancy } : {}),
+      ...(process.platform === 'darwin' && visualEffectState ? { visualEffectState } : {}),
       ...(material ? { backgroundMaterial: material } : {}),
       ...(color ? { backgroundColor: color } : {}), ...(icon ? { icon } : {}),
       webPreferences: this.webPreferences(webview, pageConfig, targetSession),

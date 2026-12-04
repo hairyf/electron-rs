@@ -178,6 +178,7 @@ class Window extends EventEmitter {
   }
   setBackgroundColor(color) { this.color = color }
   setBackgroundMaterial(material) { this.material = material; this.color = material === 'none' ? '#ffffff' : '#00000000' }
+  setVibrancy(vibrancy) { (this.vibrancyCalls ??= []).push(vibrancy) }
   getNormalBounds() { return this.getBounds() }
   getContentBounds() { return { ...this.content } }
   getContentSize() { return [this.content.width, this.content.height] }
@@ -744,6 +745,30 @@ switch (scenario) {
     linux.handle('window.create', { windowId: 2 })
     result = { initialClear, materials, cleared, changed, invalid,
       unsupported: await errorFrom(() => linux.handle('window.backgroundMaterial', { windowId: 2, material: 'acrylic' })) }
+    break
+  }
+  case 'vibrancy': {
+    context.process.platform = 'darwin'
+    await call('window.create', { windowId: 2,
+      window: { transparent: true, vibrancy: 'sidebar', visualEffectState: 'active' } })
+    const host = inspect('state.windows.get(2)')
+    const creation = { vibrancy: host.options.vibrancy ?? null,
+      visualEffectState: host.options.visualEffectState ?? null, transparent: host.options.transparent }
+    await call('window.vibrancy', { windowId: 2, vibrancy: 'under-window' })
+    const applied = host.vibrancyCalls.slice()
+    await call('window.vibrancy', { windowId: 2, vibrancy: null })
+    const cleared = host.vibrancyCalls.slice()
+    const invalid = await errorFrom(() => call('window.vibrancy', { windowId: 2, vibrancy: 'blur' }))
+    const invalidState = await errorFrom(() => call('window.create', { windowId: 3,
+      window: { vibrancy: 'sidebar', visualEffectState: 'always' } }))
+    const invalidCreation = await errorFrom(() => call('window.create', { windowId: 4, window: { vibrancy: 'blur' } }))
+    const win32 = createRuntime(vm.createContext({ ...context,
+      process: { ...context.process, platform: 'win32' } }), electron, { require: context.require })
+    win32.handle('window.create', { windowId: 5,
+      window: { vibrancy: 'sidebar', visualEffectState: 'active' } })
+    const ignored = win32.state.windows.get(5).options.vibrancy ?? null
+    const unsupported = await errorFrom(() => win32.handle('window.vibrancy', { windowId: 5, vibrancy: 'sidebar' }))
+    result = { creation, applied, cleared, invalid, invalidState, invalidCreation, ignored, unsupported }
     break
   }
   case 'backgrounds': {
