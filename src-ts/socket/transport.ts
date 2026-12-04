@@ -13,7 +13,7 @@ const synchronousMethods = new Set([
   'window.contentProtected', 'window.center', 'window.requestAttention', 'window.show', 'window.hide',
   'window.focus', 'window.close', 'window.destroy', 'window.visibleOnAllWorkspaces', 'window.enabled',
   'window.enabledQuery', 'window.progressBar', 'window.shadow', 'window.decorations', 'window.badgeCount',
-  'window.overlayIcon', 'window.backgroundColor', 'window.backgroundMaterial', 'window.ignoreCursorEvents',
+  'window.overlayIcon', 'window.backgroundColor', 'window.backgroundMaterial', 'window.vibrancy', 'window.ignoreCursorEvents',
   'window.displays', 'window.cursorPosition', 'window.currentDisplay', 'window.displayForPoint', 'window.trafficLight', 'window.startDrag',
 ])
 

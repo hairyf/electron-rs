@@ -194,6 +194,35 @@ pub mod window {
     Tabbed,
   }
 
+  /// macOS window materials; Electron's deprecated `appearance-based` is omitted.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  #[serde(rename_all = "kebab-case")]
+  pub enum Vibrancy {
+    Titlebar,
+    Selection,
+    Menu,
+    Popover,
+    Sidebar,
+    Header,
+    Sheet,
+    Window,
+    Hud,
+    FullscreenUi,
+    Tooltip,
+    Content,
+    UnderWindow,
+    UnderPage,
+  }
+
+  /// macOS only; whether the vibrancy material follows the window's activity state.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  pub enum VisualEffectState {
+    FollowWindow,
+    Active,
+    Inactive,
+  }
+
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "lowercase")]
   pub enum ProgressState {
@@ -335,6 +364,12 @@ pub mod window {
     pub shadow: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_color: Option<Color>,
+    /// macOS only; a transparent window lets the material show through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibrancy: Option<Vibrancy>,
+    /// macOS only; requires `vibrancy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_effect_state: Option<VisualEffectState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_bar_style: Option<TitleBarStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,6 +471,8 @@ pub mod window {
     SetOverlayIcon { window_id: u32, icon: Option<Icon>, description: String } => (), "window.overlayIcon";
     SetBackgroundColor { window_id: u32, color: Option<Color> } => (), "window.backgroundColor";
     SetBackgroundMaterial { window_id: u32, material: BackgroundMaterial } => (), "window.backgroundMaterial";
+    /// macOS only; `None` removes the material (the wire parameter must be explicit null).
+    SetVibrancy { window_id: u32, vibrancy: Option<Vibrancy> } => (), "window.vibrancy";
     SetTheme { window_id: u32, theme: Theme } => (), "window.theme", deferred = true;
     IgnoreCursorEvents { window_id: u32, ignore: bool } => (), "window.ignoreCursorEvents";
     QueryTheme { window_id: u32 } => ThemeState, "window.themeQuery", deferred = true;
@@ -931,6 +968,22 @@ mod tests {
       json!({"windowId": 2, "parentId": null}),
     );
     round_trip(
+      window::SetVibrancy {
+        window_id: 2,
+        vibrancy: Some(window::Vibrancy::Sidebar),
+      },
+      "window.vibrancy",
+      json!({"windowId": 2, "vibrancy": "sidebar"}),
+    );
+    round_trip(
+      window::SetVibrancy {
+        window_id: 2,
+        vibrancy: None,
+      },
+      "window.vibrancy",
+      json!({"windowId": 2, "vibrancy": null}),
+    );
+    round_trip(
       window::SetSizeConstraints {
         window_id: 2,
         constraints: BTreeMap::from([
@@ -1072,6 +1125,42 @@ mod tests {
       serde_json::to_value(absent).unwrap(),
       json!({"windowId": 2, "window": {}})
     );
+  }
+
+  #[test]
+  fn macos_vibrancy_is_typed_on_window_configs() {
+    let params = json!({
+      "windowId": 2,
+      "window": {"vibrancy": "under-window", "visualEffectState": "active"},
+    });
+    let request: window::Create = serde_json::from_value(params.clone()).unwrap();
+    assert_eq!(request.window.vibrancy, Some(window::Vibrancy::UnderWindow));
+    assert_eq!(
+      request.window.visual_effect_state,
+      Some(window::VisualEffectState::Active)
+    );
+    assert!(request.window.additional.is_empty());
+    round_trip(request, "window.create", params);
+    assert!(serde_json::from_value::<window::Create>(
+      json!({"windowId": 2, "window": {"vibrancy": "blur"}})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<window::Create>(
+      json!({"windowId": 2, "window": {"visualEffectState": "always"}})
+    )
+    .is_err());
+    assert_eq!(
+      serde_json::from_value::<window::SetVibrancy>(
+        json!({"windowId": 2, "vibrancy": "fullscreen-ui"})
+      )
+      .unwrap()
+      .vibrancy,
+      Some(window::Vibrancy::FullscreenUi)
+    );
+    assert!(serde_json::from_value::<window::SetVibrancy>(
+      json!({"windowId": 2, "vibrancy": "followWindow"})
+    )
+    .is_err());
   }
 
   fn response<R: RpcRequest>(value: Value) -> R::Response {

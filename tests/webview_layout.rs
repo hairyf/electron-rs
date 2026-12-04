@@ -21,6 +21,7 @@ fn observe(scenario: &str) -> &'static Value {
                 "rpc",
                 "main-window",
                 "effects",
+                "vibrancy",
                 "backgrounds",
                 "configuration",
                 "constraints",
@@ -367,6 +368,31 @@ fn clearing_background_effects_restores_transparency_and_updated_color() {
         observed["unsupported"],
         "Electron background materials require Windows 11 22H2 or later"
     );
+}
+
+#[test]
+fn macos_vibrancy_creation_and_updates_follow_the_wire() {
+    let observed = observe("vibrancy");
+
+    assert_eq!(
+        observed["creation"],
+        json!({ "vibrancy": "sidebar", "visualEffectState": "active", "transparent": true })
+    );
+    assert_eq!(observed["applied"], json!(["under-window"]));
+    assert_eq!(
+        observed["cleared"],
+        json!(["under-window", null]),
+        "clearing the material must send an explicit null"
+    );
+    assert_eq!(observed["invalid"], "invalid vibrancy effect blur");
+    assert_eq!(observed["invalidState"], "invalid visual effect state always");
+    assert_eq!(observed["invalidCreation"], "invalid vibrancy effect blur");
+    assert_eq!(
+        observed["ignored"],
+        Value::Null,
+        "non-macOS creation must not forward the material option"
+    );
+    assert_eq!(observed["unsupported"], "Electron vibrancy requires macOS");
 }
 
 #[test]

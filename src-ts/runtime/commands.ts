@@ -116,6 +116,7 @@ function windowCommands(ctx: CommandContext): CommandTable {
     'window.overlayIcon': (p) => { window(p).setOverlayIcon(p.icon, p.description || ''); return null },
     'window.backgroundColor': (p) => { window(p).setBackgroundColor(p.color); return null },
     'window.backgroundMaterial': (p) => { window(p).setBackgroundMaterial(p.material); return null },
+    'window.vibrancy': (p) => { window(p).setVibrancy(p.vibrancy ?? null); return null },
     'window.theme': (p) => window(p).setTheme(p.theme),
     'window.ignoreCursorEvents': (p) => { window(p).ignoreCursorEvents(p.ignore); return null },
     'window.themeQuery': async (p) => ({ theme: (await window(p).readTheme()).theme }),

@@ -7,6 +7,10 @@ import { readContentsTheme } from './native/theme'
 import type { AppKit } from './native/appkit'
 
 export type Theme = 'dark' | 'light' | null
+export type Vibrancy = 'titlebar' | 'selection' | 'menu' | 'popover' | 'sidebar' | 'header' | 'sheet' | 'window' | 'hud' | 'fullscreen-ui' | 'tooltip' | 'content' | 'under-window' | 'under-page'
+export type VisualEffectState = 'followWindow' | 'active' | 'inactive'
+const vibrancyEffects: readonly string[] = ['titlebar', 'selection', 'menu', 'popover', 'sidebar', 'header', 'sheet', 'window', 'hud', 'fullscreen-ui', 'tooltip', 'content', 'under-window', 'under-page']
+const visualEffectStates: readonly string[] = ['followWindow', 'active', 'inactive']
 export interface SizeConstraint { value: number; physical: boolean }
 export type SizeConstraints = Partial<Record<'minWidth' | 'minHeight' | 'maxWidth' | 'maxHeight', SizeConstraint | null>>
 export type ConstraintInput = number | { value?: number; physical?: boolean } | null | undefined
@@ -25,6 +29,7 @@ export interface WindowConfig extends Record<string, unknown> {
   minimizable?: boolean; closable?: boolean; alwaysOnTop?: boolean; skipTaskbar?: boolean
   shadow?: boolean; backgroundColor?: string | number[]; titleBarStyle?: string; titleBarHidden?: boolean
   hiddenTitle?: boolean; trafficLightPosition?: { x: number; y: number }
+  vibrancy?: string; visualEffectState?: string
   visibleOnAllWorkspaces?: boolean; contentProtected?: boolean
   preventOverflow?: boolean | { width?: number; height?: number }; theme?: string | null
   webviewTag?: boolean
@@ -54,6 +59,7 @@ type NativeWindow = BaseWindow & {
   setSimpleFullScreen?(fullscreen: boolean): void
   isSimpleFullScreen?(): boolean
   setBackgroundMaterial?(material: 'none' | 'acrylic' | 'mica' | 'tabbed'): void
+  setVibrancy?(vibrancy: Vibrancy | null): void
 }
 type FullscreenRestore = { bounds: Rectangle; maximized: boolean }
 const DEVICE_PIXEL_RATIO_PROBE = 'window.devicePixelRatio'
@@ -429,6 +435,11 @@ export class Window extends EventEmitter<WindowEvents> {
     this.native.setBackgroundMaterial?.(material as 'none' | 'acrylic' | 'mica' | 'tabbed')
     if (material === 'none') { this.native.setBackgroundColor(this.materialBackground ?? this.background); this.materialBackground = undefined }
   }
+  setVibrancy(value: string | null | undefined): void {
+    const vibrancy = normalizeVibrancy(value)
+    if (this.env.platform !== 'darwin') throw new Error('Electron vibrancy requires macOS')
+    this.native.setVibrancy?.(vibrancy)
+  }
 
   setCursor(changes: Partial<CursorState>): Promise<null> {
     if (changes.cursor !== undefined && !/^[a-z][a-z-]*$/.test(changes.cursor)) throw new Error('invalid cursor icon')
@@ -577,6 +588,16 @@ export function normalizeTheme(theme: string | null | undefined): Theme {
   if (theme === 'dark' || theme === 'light') return theme
   if (theme == null || theme === 'system') return null
   throw new Error(`invalid window theme ${theme}`)
+}
+export function normalizeVibrancy(value: unknown): Vibrancy | null {
+  if (value == null || value === '') return null
+  if (typeof value === 'string' && vibrancyEffects.includes(value)) return value as Vibrancy
+  throw new Error(`invalid vibrancy effect ${String(value)}`)
+}
+export function normalizeVisualEffectState(value: unknown): VisualEffectState | undefined {
+  if (value == null) return undefined
+  if (typeof value === 'string' && visualEffectStates.includes(value)) return value as VisualEffectState
+  throw new Error(`invalid visual effect state ${String(value)}`)
 }
 export function cssColor(color: unknown): string | undefined {
   if (typeof color === 'string') return color
