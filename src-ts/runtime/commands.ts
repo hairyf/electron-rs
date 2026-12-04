@@ -187,7 +187,7 @@ function protocolCommands(ctx: CommandContext): CommandTable {
 }
 
 function appCommands(ctx: CommandContext): CommandTable {
-  const isMac = ctx.display.platform === 'darwin'
+  const isMac = ctx.display?.platform === 'darwin'
 
   return {
     'app.setMenu': (p) => { ctx.setMenu(p.menu); return null },
