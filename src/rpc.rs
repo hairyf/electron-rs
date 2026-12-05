@@ -1277,6 +1277,7 @@ mod tests {
       .chain(browser::SCHEDULING)
       .chain(protocol::SCHEDULING)
       .chain(app::SCHEDULING)
+      .chain(shortcuts::SCHEDULING)
     {
       assert_eq!(deferred, !synchronous.contains(method), "{method}");
     }
@@ -1333,16 +1334,18 @@ mod tests {
 pub mod shortcuts {
   use super::*;
 
+  // 全部走异步回包：get/edit 读写磁盘，不能阻塞在 Chromium 的同步策略回调里
+  // （transport 的 synchronousMethods 白名单只放行不回 Promise 的窗口原语）。
   requests! {
     /// Configure the device preference file and input platform once per process.
-    Setup { path: String, platform: String } => serde_json::Value, "shortcuts.setup";
+    Setup { path: String, platform: String } => serde_json::Value, "shortcuts.setup", deferred = true;
     /// Register the product command catalog and read the accepted configuration.
-    Get { definitions: serde_json::Value } => serde_json::Value, "shortcuts.get";
+    Get { definitions: serde_json::Value } => serde_json::Value, "shortcuts.get", deferred = true;
     /// Apply one revision-checked preference edit.
-    Edit { edit: serde_json::Value, revision: String } => serde_json::Value, "shortcuts.edit";
+    Edit { edit: serde_json::Value, revision: String } => serde_json::Value, "shortcuts.edit", deferred = true;
     /// Enter or leave physical-key recording for the shortcut editor.
-    Recording { active: bool } => serde_json::Value, "shortcuts.recording";
+    Recording { active: bool } => serde_json::Value, "shortcuts.recording", deferred = true;
     /// Close the focused product window when the accepted revision still matches.
-    CloseWindow { revision: String } => serde_json::Value, "shortcuts.closeWindow";
+    CloseWindow { revision: String } => serde_json::Value, "shortcuts.closeWindow", deferred = true;
   }
 }
