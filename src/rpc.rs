@@ -219,6 +219,8 @@ pub mod window {
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "camelCase")]
   pub enum VisualEffectState {
+    /// Tauri spells this variant `followsWindowActiveState`; accept both spellings.
+    #[serde(alias = "followsWindowActiveState")]
     FollowWindow,
     Active,
     Inactive,
@@ -1208,6 +1210,14 @@ mod tests {
       .unwrap()
       .state,
       Some(window::VisualEffectState::Active)
+    );
+    assert_eq!(
+      serde_json::from_value::<window::SetBackgroundMaterial>(
+        json!({"windowId": 2, "material": "acrylic", "state": "followsWindowActiveState"})
+      )
+      .unwrap()
+      .state,
+      Some(window::VisualEffectState::FollowWindow)
     );
   }
 
