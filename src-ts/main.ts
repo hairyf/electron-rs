@@ -12,6 +12,7 @@ import { SystemTheme } from './runtime/native/system-theme'
 import { Policies } from './runtime/policy'
 import type { PopupPlan } from './runtime/policy'
 import { Protocols } from './runtime/protocol'
+import { Shortcuts } from './runtime/shortcuts'
 import { Webviews } from './runtime/webview'
 import { menuTemplate, Windows } from './runtime/window'
 import type { WindowMenuItem } from './runtime/window'
@@ -130,6 +131,14 @@ const factory = new Factory({
   popups,
 })
 
+// 快捷键：输入捕获挂在 Webviews 注册点，偏好持久化由 Rust 侧 setup 指定路径后启用。
+const shortcuts = new Shortcuts({ transport, webviews })
+const addWebview = webviews.add.bind(webviews)
+webviews.add = (webview) => {
+  addWebview(webview)
+  shortcuts.attach(webview)
+}
+
 // ── 命令表 ─────────────────────────────────────────────────────────────────
 // 命令只是 adapter：解析 id → 取领域对象 → 调一个方法。
 const commands = createCommands({
@@ -144,6 +153,7 @@ const commands = createCommands({
   applyTheme: (preference) => systemTheme.set(preference),
   display: { screen, platform: process.platform },
   respond: (id, response) => transport.respond(id, response),
+  shortcuts,
 })
 
 // ── 组装 ───────────────────────────────────────────────────────────────────
