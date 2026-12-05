@@ -769,9 +769,19 @@ switch (scenario) {
       transparent: true, windowEffects: { effects: ['acrylic'], state: 'active' } } })
     const created = inspect('state.windows.get(4)')
     created.emit('focus')
+    const win10Require = (name) => name === 'node:os'
+      ? { tmpdir: () => '.', release: () => '10.0.22000' } : context.require(name)
+    const win10 = createRuntime(vm.createContext({ ...context,
+      process: { ...context.process, platform: 'win32' }, require: win10Require }), electron, { require: win10Require })
+    await win10.handle('window.create', { windowId: 6, window: {
+      transparent: true, windowEffects: { effects: ['acrylic'], state: 'active' } } })
+    const win10Window = win10.state.windows.get(6)
+    win10Window.emit('blur')
     result = { initialClear, materials, cleared, changed, invalid, unsupported,
       reapplied, reapplyAfterClear, invalidState, inactiveReapplied,
-      creationReapplied: created.materialCalls.at(-1) }
+      creationReapplied: created.materialCalls.at(-1),
+      win10Reapplied: (win10Window.materialCalls ?? []).length,
+      win10Unsupported: await errorFrom(() => win10.handle('window.backgroundMaterial', { windowId: 6, material: 'acrylic' })) }
     break
   }
   case 'vibrancy': {

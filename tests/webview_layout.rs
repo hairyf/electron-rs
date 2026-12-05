@@ -383,6 +383,14 @@ fn clearing_background_effects_restores_transparency_and_updated_color() {
         observed["creationReapplied"], "acrylic",
         "windowEffects state must arm the blur/focus re-apply"
     );
+    assert_eq!(
+        observed["win10Reapplied"], 0,
+        "pre-22621 Windows must not arm a re-apply the API cannot run"
+    );
+    assert_eq!(
+        observed["win10Unsupported"],
+        "Electron background materials require Windows 11 22H2 or later"
+    );
 }
 
 #[test]
