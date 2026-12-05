@@ -887,6 +887,7 @@ mod tests {
       .chain(browser::METHODS)
       .chain(protocol::METHODS)
       .chain(app::METHODS)
+      .chain(shortcuts::METHODS)
       .copied()
       .collect();
     let registered: BTreeSet<_> = methods.iter().copied().collect();
@@ -1325,5 +1326,23 @@ mod tests {
     }
     .deferred());
     assert!(!window::Geometry { window_id: 1 }.notification());
+  }
+}
+
+/// Shortcut input capture, device-local preference storage and renderer bridge commands.
+pub mod shortcuts {
+  use super::*;
+
+  requests! {
+    /// Configure the device preference file and input platform once per process.
+    Setup { path: String, platform: String } => serde_json::Value, "shortcuts.setup";
+    /// Register the product command catalog and read the accepted configuration.
+    Get { definitions: serde_json::Value } => serde_json::Value, "shortcuts.get";
+    /// Apply one revision-checked preference edit.
+    Edit { edit: serde_json::Value, revision: String } => serde_json::Value, "shortcuts.edit";
+    /// Enter or leave physical-key recording for the shortcut editor.
+    Recording { active: bool } => serde_json::Value, "shortcuts.recording";
+    /// Close the focused product window when the accepted revision still matches.
+    CloseWindow { revision: String } => serde_json::Value, "shortcuts.closeWindow";
   }
 }

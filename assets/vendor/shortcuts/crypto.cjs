@@ -1,0 +1,1 @@
+Object.defineProperty(exports,Symbol.toStringTag,{value:`Module`});let e=require("node:crypto");function t(){return(0,e.randomUUID)()}exports.randomUUID=t;

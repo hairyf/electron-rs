@@ -9,6 +9,7 @@ import type { ThemePreference } from './native/system-theme'
 import type { Policies } from './policy'
 import type { Protocols } from './protocol'
 import type { CookieInit, Webview, Webviews } from './webview'
+import type { Shortcuts } from './shortcuts'
 import type { Window, Windows, WindowMenuItem } from './window'
 
 /**
@@ -34,6 +35,7 @@ export interface CommandContext {
   readonly executions?: Executions
   /** 窗口与页面的创建涉及策略装配，由组合根提供。 */
   readonly factory: WindowFactory
+  readonly shortcuts: Shortcuts
   /** 回复阻塞中的策略请求（webview.newWindowResponse）。 */
   readonly respond: (id: number, response: unknown) => void
 }
@@ -184,6 +186,16 @@ function protocolCommands(ctx: CommandContext): CommandTable {
     'webHost.bind': (p) => { ctx.protocols.authenticatedHosts.bind(ctx.webviews.get(p.webviewId), p.hostId); return null },
     'protocol.register': (p) => { ctx.protocols.register(p.scheme); return null },
     'protocol.respond': (p) => { ctx.protocols.answer(p.id, p); return null },
+  }
+}
+
+function shortcutCommands(ctx: CommandContext): CommandTable {
+  return {
+    'shortcuts.setup': (p) => ctx.shortcuts.setup(p),
+    'shortcuts.get': (p) => ctx.shortcuts.get(p),
+    'shortcuts.edit': (p) => ctx.shortcuts.edit(p),
+    'shortcuts.recording': (p) => ctx.shortcuts.setRecording(p),
+    'shortcuts.closeWindow': (p) => ctx.shortcuts.closeWindow(p),
   }
 }
 
