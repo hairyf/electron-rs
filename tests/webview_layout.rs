@@ -368,6 +368,21 @@ fn clearing_background_effects_restores_transparency_and_updated_color() {
         observed["unsupported"],
         "Electron background materials require Windows 11 22H2 or later"
     );
+    assert_eq!(
+        observed["reapplied"],
+        json!(["acrylic", "acrylic"]),
+        "the active state must re-apply the material on blur and focus"
+    );
+    assert_eq!(observed["reapplyAfterClear"], 0);
+    assert_eq!(observed["invalidState"], "invalid visual effect state always");
+    assert_eq!(
+        observed["inactiveReapplied"], 0,
+        "the inactive state has no Electron-level override"
+    );
+    assert_eq!(
+        observed["creationReapplied"], "acrylic",
+        "windowEffects state must arm the blur/focus re-apply"
+    );
 }
 
 #[test]
@@ -380,12 +395,30 @@ fn macos_vibrancy_creation_and_updates_follow_the_wire() {
     );
     assert_eq!(observed["applied"], json!(["under-window"]));
     assert_eq!(
+        observed["states"],
+        json!(["active"]),
+        "an update carries visualEffectState to the AppKit bridge"
+    );
+    assert_eq!(
         observed["cleared"],
         json!(["under-window", null]),
         "clearing the material must send an explicit null"
     );
+    assert_eq!(
+        observed["clearedStates"],
+        json!(["active"]),
+        "clearing the material must not touch the effect state"
+    );
+    assert_eq!(
+        observed["stateWithoutMaterial"], true,
+        "a state without a material has nothing to update"
+    );
     assert_eq!(observed["invalid"], "invalid vibrancy effect blur");
     assert_eq!(observed["invalidState"], "invalid visual effect state always");
+    assert_eq!(
+        observed["invalidCreationState"],
+        "invalid visual effect state always"
+    );
     assert_eq!(observed["invalidCreation"], "invalid vibrancy effect blur");
     assert_eq!(
         observed["ignored"],

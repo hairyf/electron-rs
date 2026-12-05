@@ -17,6 +17,7 @@ export interface AppKit {
   setMaximizable(handle: Buffer, enabled: boolean): void
   isMaximizable(handle: Buffer): boolean
   setTrafficLightPosition(handle: Buffer, x: number, y: number): void
+  setVisualEffectState(handle: Buffer, state: 'followWindow' | 'active' | 'inactive'): void
   startDrag(handle: Buffer): void
 }
 

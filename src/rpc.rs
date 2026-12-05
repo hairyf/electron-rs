@@ -214,7 +214,8 @@ pub mod window {
     UnderPage,
   }
 
-  /// macOS only; whether the vibrancy material follows the window's activity state.
+  /// Whether a window material follows the window's activity state.
+  /// Electron spells the default state `followWindow` on both platforms.
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "camelCase")]
   pub enum VisualEffectState {
@@ -470,9 +471,19 @@ pub mod window {
     SetBadgeCount { count: Option<u32> } => (), "window.badgeCount";
     SetOverlayIcon { window_id: u32, icon: Option<Icon>, description: String } => (), "window.overlayIcon";
     SetBackgroundColor { window_id: u32, color: Option<Color> } => (), "window.backgroundColor";
-    SetBackgroundMaterial { window_id: u32, material: BackgroundMaterial } => (), "window.backgroundMaterial";
+    /// `state` is optional so pre-state callers keep the native default.
+    SetBackgroundMaterial {
+      window_id: u32,
+      material: BackgroundMaterial,
+      #[serde(skip_serializing_if = "Option::is_none")] state: Option<VisualEffectState>,
+    } => (), "window.backgroundMaterial";
     /// macOS only; `None` removes the material (the wire parameter must be explicit null).
-    SetVibrancy { window_id: u32, vibrancy: Option<Vibrancy> } => (), "window.vibrancy";
+    /// `state` updates `visualEffectState` on the existing material, if any.
+    SetVibrancy {
+      window_id: u32,
+      vibrancy: Option<Vibrancy>,
+      #[serde(skip_serializing_if = "Option::is_none")] state: Option<VisualEffectState>,
+    } => (), "window.vibrancy";
     SetTheme { window_id: u32, theme: Theme } => (), "window.theme", deferred = true;
     IgnoreCursorEvents { window_id: u32, ignore: bool } => (), "window.ignoreCursorEvents";
     QueryTheme { window_id: u32 } => ThemeState, "window.themeQuery", deferred = true;
@@ -968,17 +979,37 @@ mod tests {
       json!({"windowId": 2, "parentId": null}),
     );
     round_trip(
+      window::SetBackgroundMaterial {
+        window_id: 2,
+        material: window::BackgroundMaterial::Acrylic,
+        state: Some(window::VisualEffectState::Active),
+      },
+      "window.backgroundMaterial",
+      json!({"windowId": 2, "material": "acrylic", "state": "active"}),
+    );
+    round_trip(
+      window::SetBackgroundMaterial {
+        window_id: 2,
+        material: window::BackgroundMaterial::None,
+        state: None,
+      },
+      "window.backgroundMaterial",
+      json!({"windowId": 2, "material": "none"}),
+    );
+    round_trip(
       window::SetVibrancy {
         window_id: 2,
         vibrancy: Some(window::Vibrancy::Sidebar),
+        state: Some(window::VisualEffectState::Inactive),
       },
       "window.vibrancy",
-      json!({"windowId": 2, "vibrancy": "sidebar"}),
+      json!({"windowId": 2, "vibrancy": "sidebar", "state": "inactive"}),
     );
     round_trip(
       window::SetVibrancy {
         window_id: 2,
         vibrancy: None,
+        state: None,
       },
       "window.vibrancy",
       json!({"windowId": 2, "vibrancy": null}),
@@ -1161,6 +1192,23 @@ mod tests {
       json!({"windowId": 2, "vibrancy": "followWindow"})
     )
     .is_err());
+    let material: window::SetBackgroundMaterial = serde_json::from_value(
+      json!({"windowId": 2, "material": "mica", "state": "inactive"}),
+    )
+    .unwrap();
+    assert_eq!(material.state, Some(window::VisualEffectState::Inactive));
+    assert!(serde_json::from_value::<window::SetBackgroundMaterial>(
+      json!({"windowId": 2, "material": "mica", "state": "always"})
+    )
+    .is_err());
+    assert_eq!(
+      serde_json::from_value::<window::SetVibrancy>(
+        json!({"windowId": 2, "vibrancy": "sidebar", "state": "active"})
+      )
+      .unwrap()
+      .state,
+      Some(window::VisualEffectState::Active)
+    );
   }
 
   fn response<R: RpcRequest>(value: Value) -> R::Response {

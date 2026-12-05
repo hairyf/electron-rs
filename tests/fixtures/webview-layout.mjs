@@ -177,7 +177,11 @@ class Window extends EventEmitter {
     return /^#[0-9a-f]{8}$/i.test(color) ? color.slice(0, 7) : color
   }
   setBackgroundColor(color) { this.color = color }
-  setBackgroundMaterial(material) { this.material = material; this.color = material === 'none' ? '#ffffff' : '#00000000' }
+  setBackgroundMaterial(material) {
+    this.material = material
+    this.color = material === 'none' ? '#ffffff' : '#00000000'
+    ;(this.materialCalls ??= []).push(material)
+  }
   setVibrancy(vibrancy) { (this.vibrancyCalls ??= []).push(vibrancy) }
   getNormalBounds() { return this.getBounds() }
   getContentBounds() { return { ...this.content } }
@@ -248,6 +252,7 @@ const appkit = {
   setMaximizable(handle, enabled) { this.window(handle).nativeMaximizable = enabled },
   isMaximizable(handle) { return this.window(handle).nativeMaximizable !== false },
   setTrafficLightPosition(handle, x, y) { (this.window(handle).nativeInsets ??= []).push({ x, y }) },
+  setVisualEffectState(handle, state) { (this.window(handle).visualEffectStates ??= []).push(state) },
   startDrag(handle) { (this.window(handle).nativeDrags ??= []).push(handle.readBigUInt64LE().toString()) },
 }
 const electron = {
@@ -743,8 +748,30 @@ switch (scenario) {
     const linuxContext = vm.createContext({ ...context, process: { ...context.process, platform: 'linux' } })
     const linux = createRuntime(linuxContext, electron, { require: context.require })
     linux.handle('window.create', { windowId: 2 })
-    result = { initialClear, materials, cleared, changed, invalid,
-      unsupported: await errorFrom(() => linux.handle('window.backgroundMaterial', { windowId: 2, material: 'acrylic' })) }
+    const unsupported = await errorFrom(() => linux.handle('window.backgroundMaterial', { windowId: 2, material: 'acrylic' }))
+    await call('window.create', { windowId: 3, window: { transparent: true } })
+    const reactive = inspect('state.windows.get(3)')
+    await call('window.backgroundMaterial', { windowId: 3, material: 'acrylic', state: 'active' })
+    reactive.emit('blur')
+    reactive.emit('focus')
+    const reapplied = reactive.materialCalls.slice(-2)
+    await call('window.backgroundMaterial', { windowId: 3, material: 'none' })
+    const clearedAt = reactive.materialCalls.length
+    reactive.emit('blur')
+    const reapplyAfterClear = reactive.materialCalls.length - clearedAt
+    const invalidState = await errorFrom(() => call('window.backgroundMaterial', { windowId: 3, material: 'acrylic', state: 'always' }))
+    await call('window.backgroundMaterial', { windowId: 3, material: 'mica', state: 'inactive' })
+    const inactiveAt = reactive.materialCalls.length
+    reactive.emit('blur')
+    reactive.emit('focus')
+    const inactiveReapplied = reactive.materialCalls.length - inactiveAt
+    await call('window.create', { windowId: 4, window: {
+      transparent: true, windowEffects: { effects: ['acrylic'], state: 'active' } } })
+    const created = inspect('state.windows.get(4)')
+    created.emit('focus')
+    result = { initialClear, materials, cleared, changed, invalid, unsupported,
+      reapplied, reapplyAfterClear, invalidState, inactiveReapplied,
+      creationReapplied: created.materialCalls.at(-1) }
     break
   }
   case 'vibrancy': {
@@ -754,12 +781,17 @@ switch (scenario) {
     const host = inspect('state.windows.get(2)')
     const creation = { vibrancy: host.options.vibrancy ?? null,
       visualEffectState: host.options.visualEffectState ?? null, transparent: host.options.transparent }
-    await call('window.vibrancy', { windowId: 2, vibrancy: 'under-window' })
+    await call('window.vibrancy', { windowId: 2, vibrancy: 'under-window', state: 'active' })
     const applied = host.vibrancyCalls.slice()
-    await call('window.vibrancy', { windowId: 2, vibrancy: null })
+    const states = (host.visualEffectStates ?? []).slice()
+    await call('window.vibrancy', { windowId: 2, vibrancy: null, state: 'inactive' })
     const cleared = host.vibrancyCalls.slice()
+    const clearedStates = (host.visualEffectStates ?? []).slice()
+    await call('window.vibrancy', { windowId: 2, vibrancy: null, state: 'active' })
+    const stateWithoutMaterial = (host.visualEffectStates ?? []).length === clearedStates.length
     const invalid = await errorFrom(() => call('window.vibrancy', { windowId: 2, vibrancy: 'blur' }))
-    const invalidState = await errorFrom(() => call('window.create', { windowId: 3,
+    const invalidState = await errorFrom(() => call('window.vibrancy', { windowId: 2, vibrancy: 'sidebar', state: 'always' }))
+    const invalidCreationState = await errorFrom(() => call('window.create', { windowId: 3,
       window: { vibrancy: 'sidebar', visualEffectState: 'always' } }))
     const invalidCreation = await errorFrom(() => call('window.create', { windowId: 4, window: { vibrancy: 'blur' } }))
     const win32 = createRuntime(vm.createContext({ ...context,
@@ -768,7 +800,8 @@ switch (scenario) {
       window: { vibrancy: 'sidebar', visualEffectState: 'active' } })
     const ignored = win32.state.windows.get(5).options.vibrancy ?? null
     const unsupported = await errorFrom(() => win32.handle('window.vibrancy', { windowId: 5, vibrancy: 'sidebar' }))
-    result = { creation, applied, cleared, invalid, invalidState, invalidCreation, ignored, unsupported }
+    result = { creation, applied, states, cleared, clearedStates, stateWithoutMaterial,
+      invalid, invalidState, invalidCreationState, invalidCreation, ignored, unsupported }
     break
   }
   case 'backgrounds': {
