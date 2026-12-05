@@ -342,7 +342,7 @@ fn marker_binary(dist: &Path, value: &serde_json::Value, target: &DistributionTa
   }
   if value.get("target").and_then(serde_json::Value::as_str) != Some(target.platform) { return Ok(None); }
   if value.get("version").and_then(serde_json::Value::as_u64) == Some(MARKER_VERSION as u64)
-    && value.get("arch").and_then(serde_json::Value::as_str) != Some(target.arch)
+    && value.get("arch").and_then(serde_json::Value::as_str) != Some(target.arch.as_str())
   {
     return Ok(None);
   }

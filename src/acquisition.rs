@@ -26,12 +26,32 @@ fn host_triple_for(arch: &str, os: &str) -> String {
   format!("{arch}-{os}")
 }
 
+/// Map a Rust target CPU to the architecture name used by Electron archives.
+/// A custom mirror can serve architectures Electron does not publish, so an
+/// unrecognized CPU keeps its own name.
+fn electron_arch(cpu: &str) -> Option<&'static str> {
+  match cpu {
+    "x86_64" => Some("x64"),
+    "aarch64" => Some("arm64"),
+    "i686" | "i586" | "i386" => Some("ia32"),
+    "armv7" => Some("armv7l"),
+    "loongarch64" => Some("loong64"),
+    _ => None,
+  }
+}
+
+/// Architecture names become directory and archive path components.
+fn valid_arch_name(arch: &str) -> bool {
+  !arch.is_empty() && arch.len() <= 64
+    && arch.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
 /// One target snapshot for discovery, validation and acquisition during a build.
 #[derive(Debug, Clone)]
 pub(crate) struct DistributionTarget {
   pub triple: String,
   pub platform: &'static str,
-  pub arch: &'static str,
+  pub arch: String,
 }
 
 impl DistributionTarget {
@@ -55,18 +75,11 @@ impl DistributionTarget {
       (_, Some("linux")) | (Some("linux"), None) if !parts.any(|part| part.starts_with("android")) => "linux",
       _ => return Err(format!("unsupported Electron target operating system: {triple}").into()),
     };
-    let arch = match cpu {
-      "x86_64" => "x64",
-      "aarch64" => "arm64",
-      "i686" | "i586" | "i386" => "ia32",
-      "armv7" => "armv7l",
-      _ => return Err(format!("unsupported Electron target architecture: {triple}").into()),
+    let arch = match electron_arch(cpu) {
+      Some(arch) => arch.to_owned(),
+      None if valid_arch_name(cpu) => cpu.to_owned(),
+      None => return Err(format!("unsupported Electron target architecture: {triple}").into()),
     };
-    if !matches!((platform, arch),
-      ("win32", "x64" | "arm64" | "ia32") | ("linux", "x64" | "arm64" | "armv7l") | ("darwin", "x64" | "arm64"))
-    {
-      return Err(format!("unsupported Electron distribution target: {triple}").into());
-    }
     Ok(Self { triple: triple.into(), platform, arch })
   }
 
@@ -110,13 +123,8 @@ pub fn platform() -> String {
 /// Architecture name used by Electron's release archives.
 pub fn arch() -> String {
   let triple = target_triple();
-  match triple.split('-').next().unwrap_or_default() {
-    "x86_64" => "x64",
-    "aarch64" => "arm64",
-    "i686" | "i586" | "i386" => "ia32",
-    "armv7" => "armv7l",
-    other => other,
-  }.into()
+  let cpu = triple.split('-').next().unwrap_or_default();
+  electron_arch(cpu).map(str::to_owned).unwrap_or_else(|| cpu.to_owned())
 }
 
 fn invalid_header(message: impl Into<String>) -> io::Error {
@@ -141,7 +149,7 @@ fn number64(bytes: [u8; 8], little: bool) -> u64 {
   if little { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) }
 }
 
-fn mach_arch(header: &[u8; 32]) -> io::Result<&'static str> {
+fn mach_arch(header: &[u8; 32]) -> io::Result<Option<&'static str>> {
   let little = match &header[..4] {
     [0xcf, 0xfa, 0xed, 0xfe] => true,
     [0xfe, 0xed, 0xfa, 0xcf] => false,
@@ -150,11 +158,18 @@ fn mach_arch(header: &[u8; 32]) -> io::Result<&'static str> {
   if number32([header[12], header[13], header[14], header[15]], little) != 2 {
     return Err(invalid_header("Mach-O image is not an executable"));
   }
-  match number32([header[4], header[5], header[6], header[7]], little) {
-    0x0100_0007 => Ok("x64"),
-    0x0100_000c => Ok("arm64"),
-    _ => Err(invalid_header("unsupported Mach-O CPU")),
-  }
+  Ok(match number32([header[4], header[5], header[6], header[7]], little) {
+    0x0100_0007 => Some("x64"),
+    0x0100_000c => Some("arm64"),
+    _ => None,
+  })
+}
+
+/// Architectures this verifier can identify from an executable header.
+/// A target outside this set still works through a custom mirror; its CPU
+/// cannot be read, so only the executable format is validated.
+fn detectable_arch(arch: &str) -> bool {
+  matches!(arch, "x64" | "arm64" | "ia32" | "armv7l" | "loong64")
 }
 
 fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> io::Result<()> {
@@ -175,16 +190,19 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
     if &pe[..4] != b"PE\0\0" { return Err(invalid_header("missing PE signature")); }
     let machine = u16::from_le_bytes([pe[4], pe[5]]);
     let arch = match machine {
-      0x8664 => "x64",
-      0xaa64 => "arm64",
-      0x014c => "ia32",
-      _ => return Err(invalid_header("unsupported PE machine")),
+      0x8664 => Some("x64"),
+      0xaa64 => Some("arm64"),
+      0x014c => Some("ia32"),
+      _ => None,
     };
     let optional_size = u16::from_le_bytes([pe[20], pe[21]]) as u64;
-    let expected_magic = if arch == "ia32" { 0x010b } else { 0x020b };
-    if optional_size < 2 || offset.checked_add(24 + optional_size).is_none_or(|end| end > length)
-      || u16::from_le_bytes([pe[24], pe[25]]) != expected_magic
-    {
+    let optional_magic = u16::from_le_bytes([pe[24], pe[25]]);
+    let consistent = match arch {
+      Some("ia32") => optional_magic == 0x010b,
+      Some(_) => optional_magic == 0x020b,
+      None => matches!(optional_magic, 0x010b | 0x020b),
+    };
+    if optional_size < 2 || offset.checked_add(24 + optional_size).is_none_or(|end| end > length) || !consistent {
       return Err(invalid_header("PE machine and optional header are inconsistent"));
     }
     arch
@@ -200,13 +218,16 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
     if head[6] != 1 || !matches!(word(head[16], head[17]), 2 | 3) {
       return Err(invalid_header("ELF image is not an executable"));
     }
-    let arch = match (head[4], word(head[18], head[19])) {
-      (2, 62) => "x64",
-      (2, 183) => "arm64",
-      (1, 40) => "armv7l",
-      _ => return Err(invalid_header("unsupported or inconsistent ELF class and machine")),
+    let class = head[4];
+    if !matches!(class, 1 | 2) { return Err(invalid_header("unsupported ELF class")); }
+    let arch = match (class, word(head[18], head[19])) {
+      (2, 62) => Some("x64"),
+      (2, 183) => Some("arm64"),
+      (1, 40) => Some("armv7l"),
+      (2, 258) => Some("loong64"),
+      _ => None,
     };
-    if head[4] == 2 && head_len < 64 { return Err(invalid_header("truncated executable header")); }
+    if class == 2 && head_len < 64 { return Err(invalid_header("truncated executable header")); }
     arch
   } else {
     if target.platform != "darwin" { return Err(invalid_header("unrecognized executable format for target OS")); }
@@ -227,6 +248,7 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
           return Err(invalid_header("invalid Mach-O universal architecture table"));
         }
         let mut compatible = false;
+        let mut undetected = false;
         for index in 0..count {
           let offset = 8 + index * entry_size;
           let (cpu, start, size) = if wide {
@@ -247,22 +269,30 @@ fn verify_header(file: &mut File, length: u64, target: &DistributionTarget) -> i
           if start < 8 + count * entry_size || size < 32 || start.checked_add(size).is_none_or(|end| end > length) {
             return Err(invalid_header("Mach-O universal slice is outside executable"));
           }
-          let arch = mach_arch(&read_at::<32>(file, start, length)?)?;
-          if !matches!((cpu, arch), (0x0100_0007, "x64") | (0x0100_000c, "arm64")) {
-            return Err(invalid_header("Mach-O universal table disagrees with slice CPU"));
+          match mach_arch(&read_at::<32>(file, start, length)?)? {
+            Some(arch) => {
+              if !matches!((cpu, arch), (0x0100_0007, "x64") | (0x0100_000c, "arm64")) {
+                return Err(invalid_header("Mach-O universal table disagrees with slice CPU"));
+              }
+              compatible |= arch == target.arch;
+            }
+            None => undetected = true,
           }
-          compatible |= arch == target.arch;
         }
-        if !compatible { return Err(invalid_header("Mach-O universal executable has no target CPU")); }
-        return Ok(());
+        if compatible || (!detectable_arch(&target.arch) && undetected) { return Ok(()); }
+        return Err(invalid_header("Mach-O universal executable has no target CPU"));
       }
       _ => return Err(invalid_header("unrecognized Mach-O executable header")),
     }
   };
-  if actual != target.arch {
-    return Err(invalid_header(format!("executable CPU is {actual}, expected {}", target.arch)));
+  match actual {
+    Some(actual) if actual != target.arch.as_str() => {
+      Err(invalid_header(format!("executable CPU is {actual}, expected {}", target.arch)))
+    }
+    Some(_) => Ok(()),
+    None if detectable_arch(&target.arch) => Err(invalid_header("unsupported executable CPU")),
+    None => Ok(()),
   }
-  Ok(())
 }
 
 /// Resolve once per build. OUT_DIR identifies the consuming Cargo target root.
@@ -594,10 +624,37 @@ fn lock_cache(cache: &Path) -> Result<CacheLock, Error> {
   }
 }
 
+const OFFICIAL_RELEASE_BASE: &str = "https://github.com/electron/electron/releases/download";
+
+/// Release directory for a version, honouring an ELECTRON_MIRROR-style base.
+fn release_base(mirror: Option<&str>, version: &str) -> Result<String, Error> {
+  let root = match mirror {
+    Some(mirror) => mirror_root(mirror)?,
+    None => OFFICIAL_RELEASE_BASE,
+  };
+  Ok(format!("{}/v{version}", root.trim_end_matches('/')))
+}
+
+fn mirror_root(mirror: &str) -> Result<&str, Error> {
+  let mirror = mirror.trim();
+  let lower = mirror.to_ascii_lowercase();
+  let rest = if lower.starts_with("https://") {
+    &mirror[8..]
+  } else if lower.starts_with("http://") {
+    &mirror[7..]
+  } else {
+    return Err(format!("invalid Electron mirror URL: {mirror:?} (expected an http:// or https:// base URL)").into());
+  };
+  if rest.trim_matches('/').is_empty() || rest.chars().any(char::is_whitespace) {
+    return Err(format!("invalid Electron mirror URL: {mirror:?} (expected an http:// or https:// base URL)").into());
+  }
+  Ok(mirror)
+}
+
 /// Download and unpack only at build time, verifying before publishing the cache.
-pub(crate) fn download(version: &str, target: &DistributionTarget) -> Result<PathBuf, Error> {
+pub(crate) fn download(version: &str, target: &DistributionTarget, mirror: Option<&str>) -> Result<PathBuf, Error> {
   let cache = cache_root().ok_or("no cache directory")?;
-  let base = format!("https://github.com/electron/electron/releases/download/v{version}");
+  let base = release_base(mirror, version)?;
   let name = artifact(version, target);
   fs::create_dir_all(&cache).map_err(|error| Error::with_source(format!("create {}", cache.display()), error))?;
   let _lock = lock_cache(&cache)?;
@@ -774,7 +831,7 @@ pub(crate) fn test_binary(target: &DistributionTarget) -> Vec<u8> {
       bytes[..2].copy_from_slice(b"MZ");
       bytes[60..64].copy_from_slice(&64_u32.to_le_bytes());
       bytes[64..68].copy_from_slice(b"PE\0\0");
-      let machine: u16 = match target.arch { "x64" => 0x8664, "arm64" => 0xaa64, _ => 0x014c };
+      let machine: u16 = match target.arch.as_str() { "x64" => 0x8664, "arm64" => 0xaa64, _ => 0x014c };
       bytes[68..70].copy_from_slice(&machine.to_le_bytes());
       bytes[84..86].copy_from_slice(&2_u16.to_le_bytes());
       let magic: u16 = if target.arch == "ia32" { 0x010b } else { 0x020b };
@@ -796,7 +853,7 @@ pub(crate) fn test_binary(target: &DistributionTarget) -> Vec<u8> {
       bytes[5] = 1;
       bytes[6] = 1;
       bytes[16..18].copy_from_slice(&3_u16.to_le_bytes());
-      let machine: u16 = match target.arch { "x64" => 62, "arm64" => 183, _ => 40 };
+      let machine: u16 = match target.arch.as_str() { "x64" => 62, "arm64" => 183, "loong64" => 258, _ => 40 };
       bytes[18..20].copy_from_slice(&machine.to_le_bytes());
       bytes
     }
@@ -838,15 +895,48 @@ mod tests {
   }
 
   #[test]
-  fn target_rejects_unsupported_platforms_and_architectures() {
-    for triple in ["x86_64-unknown-freebsd", "wasm32-unknown-unknown", "riscv64gc-unknown-linux-gnu", "i686-apple-darwin", "x86_64-apple-ios", "aarch64-linux-android", "armv7-unknown-linux-androideabi"] {
+  fn release_base_uses_the_official_url_or_an_electron_mirror() {
+    assert_eq!(release_base(None, "44.7.0").unwrap(), "https://github.com/electron/electron/releases/download/v44.7.0");
+    assert_eq!(release_base(Some("https://npmmirror.com/mirrors/electron/"), "44.7.0").unwrap(), "https://npmmirror.com/mirrors/electron/v44.7.0");
+    assert_eq!(release_base(Some("  https://mirror.invalid/electron  "), "44.7.0").unwrap(), "https://mirror.invalid/electron/v44.7.0");
+    for invalid in ["", "  ", "https://", "ftp://mirror.invalid/electron", "https://mirror invalid/electron"] {
+      assert!(release_base(Some(invalid), "44.7.0").is_err(), "{invalid:?}");
+    }
+  }
+
+  #[test]
+  fn loongarch64_uses_the_loong64_archive_name() {
+    let target = target("loongarch64-unknown-linux-gnu");
+    assert_eq!(target.arch, "loong64");
+    assert_eq!(artifact("44.7.0", &target), "electron-v44.7.0-linux-loong64.zip");
+    assert_eq!(target.executable(), "electron");
+  }
+
+  #[test]
+  fn target_rejects_unsupported_operating_systems() {
+    for triple in ["x86_64-unknown-freebsd", "wasm32-unknown-unknown", "x86_64-apple-ios", "aarch64-linux-android", "armv7-unknown-linux-androideabi"] {
       assert!(DistributionTarget::from_triple(triple).is_err(), "{triple}");
     }
   }
 
   #[test]
+  fn target_accepts_architectures_outside_the_official_set() {
+    for (triple, platform, arch) in [
+      ("loongarch64-unknown-linux-gnu", "linux", "loong64"),
+      ("riscv64gc-unknown-linux-gnu", "linux", "riscv64gc"),
+      ("i686-apple-darwin", "darwin", "ia32"),
+    ] {
+      let target = target(triple);
+      assert_eq!((target.platform, target.arch.as_str()), (platform, arch), "{triple}");
+    }
+  }
+
+  #[test]
   fn host_architecture_names_resolve_without_cargo_target() {
-    for (arch, os, expected) in [("x86", "windows", "ia32"), ("arm", "linux", "armv7l"), ("aarch64", "macos", "arm64"), ("x86_64", "macos", "x64")] {
+    for (arch, os, expected) in [
+      ("x86", "windows", "ia32"), ("arm", "linux", "armv7l"), ("aarch64", "macos", "arm64"),
+      ("x86_64", "macos", "x64"), ("loongarch64", "linux", "loong64"),
+    ] {
       assert_eq!(target(&host_triple_for(arch, os)).arch, expected);
     }
   }
@@ -855,7 +945,7 @@ mod tests {
   fn executable_headers_identify_the_os_and_cpu_without_running_them() {
     let root = temporary("headers");
     let binary = root.join("renamed-binary");
-    let triples = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "i686-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "x86_64-apple-darwin", "aarch64-apple-darwin"];
+    let triples = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "i686-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "loongarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"];
     for triple in triples {
       let expected = target(triple);
       fs::write(&binary, test_binary(&expected)).unwrap();
@@ -867,6 +957,22 @@ mod tests {
         }
       }
     }
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn unknown_architectures_are_verified_by_executable_format_only() {
+    let root = temporary("unknown-arch");
+    let binary = root.join("electron");
+    // ELF64 machine 243 (RISC-V) has no known architecture mapping.
+    let mut bytes = test_binary(&target("x86_64-unknown-linux-gnu"));
+    bytes[18..20].copy_from_slice(&243_u16.to_le_bytes());
+    fs::write(&binary, &bytes).unwrap();
+    target("riscv64gc-unknown-linux-gnu").verify_binary(&binary).unwrap();
+    assert!(target("x86_64-unknown-linux-gnu").verify_binary(&binary).is_err());
+    // A detectable CPU still has to match, even for an unknown target.
+    fs::write(&binary, test_binary(&target("aarch64-unknown-linux-gnu"))).unwrap();
+    assert!(target("riscv64gc-unknown-linux-gnu").verify_binary(&binary).is_err());
     fs::remove_dir_all(root).unwrap();
   }
 
