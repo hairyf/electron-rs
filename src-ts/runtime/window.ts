@@ -29,7 +29,7 @@ export interface WindowConfig extends Record<string, unknown> {
   minimizable?: boolean; closable?: boolean; alwaysOnTop?: boolean; skipTaskbar?: boolean
   shadow?: boolean; backgroundColor?: string | number[]; titleBarStyle?: string; titleBarHidden?: boolean
   hiddenTitle?: boolean; trafficLightPosition?: { x: number; y: number }
-  vibrancy?: string; visualEffectState?: string
+  vibrancy?: string; visualEffectState?: string; windowEffects?: { effects?: string[]; state?: string }
   visibleOnAllWorkspaces?: boolean; contentProtected?: boolean
   preventOverflow?: boolean | { width?: number; height?: number }; theme?: string | null
   webviewTag?: boolean
@@ -61,6 +61,7 @@ type NativeWindow = BaseWindow & {
   setBackgroundMaterial?(material: 'none' | 'acrylic' | 'mica' | 'tabbed'): void
   setVibrancy?(vibrancy: Vibrancy | null): void
 }
+type BackgroundMaterial = 'acrylic' | 'mica' | 'tabbed'
 type FullscreenRestore = { bounds: Rectangle; maximized: boolean }
 const DEVICE_PIXEL_RATIO_PROBE = 'window.devicePixelRatio'
 const METRICS_EVENTS = ['resize', 'move', 'maximize', 'unmaximize', 'restore', 'enter-full-screen', 'leave-full-screen'] as const
@@ -87,6 +88,15 @@ export class Window extends EventEmitter<WindowEvents> {
   private decorations: boolean
   private background: string
   private materialBackground?: string
+  private material?: BackgroundMaterial
+  private reapplyMaterial = false
+  private readonly onWindowActivity = () => {
+    // DWM switches acrylic/mica to its inactive look on blur; re-applying the
+    // backdrop is the only Electron surface that can nudge it back while the
+    // window is unfocused. It is best effort: the window may be closing.
+    if (!this.reapplyMaterial || this.destroyed || !this.material) return
+    try { this.native.setBackgroundMaterial?.(this.material) } catch {}
+  }
   private cursor: CursorState = { visible: true }
   private fullscreenBounds?: FullscreenRestore
   private theme: Theme = null
@@ -122,7 +132,10 @@ export class Window extends EventEmitter<WindowEvents> {
         if (this.config.trafficLightPosition) this.setTrafficLight(this.config.trafficLightPosition)
       }
     }
-    if (this.env.platform === 'win32') this.applyAppDetails()
+    if (this.env.platform === 'win32') {
+      this.applyAppDetails()
+      this.watchWindowEffects()
+    }
     if (this.env.platform === 'linux') this.setBackgroundColor(this.config.backgroundColor)
     if (this.env.platform === 'linux' && this.config.focusable === false) this.native.setFocusable(false)
     const emitter = this.native as unknown as NodeJS.EventEmitter
@@ -180,6 +193,8 @@ export class Window extends EventEmitter<WindowEvents> {
     const emitter = this.native as unknown as NodeJS.EventEmitter
     for (const event of METRICS_EVENTS) emitter.removeListener(event, this.onMetricsChanged)
     emitter.removeListener('app-command', this.onAppCommand)
+    emitter.removeListener('blur', this.onWindowActivity)
+    emitter.removeListener('focus', this.onWindowActivity)
   }
 
   get scale(): number { return this.scaleCache ?? this.displayScale() }
@@ -427,18 +442,47 @@ export class Window extends EventEmitter<WindowEvents> {
     if (this.materialBackground !== undefined) this.materialBackground = value
     if (this.env.platform === 'linux') this.native.contentView.setBackgroundColor(value)
   }
-  setBackgroundMaterial(material: string): void {
+  setBackgroundMaterial(material: string, state?: string | null): void {
     if (!['none', 'acrylic', 'mica', 'tabbed'].includes(material)) throw new Error('invalid background material')
-    const release = os.release()
-    if (this.env.platform !== 'win32' || Number(release.split('.')[2]) < 22621) throw new Error('Electron background materials require Windows 11 22H2 or later')
+    const effectState = normalizeVisualEffectState(state)
+    if (!this.supportsBackgroundMaterial()) throw new Error('Electron background materials require Windows 11 22H2 or later')
     if (material !== 'none' && this.materialBackground === undefined) this.materialBackground = this.background
     this.native.setBackgroundMaterial?.(material as 'none' | 'acrylic' | 'mica' | 'tabbed')
     if (material === 'none') { this.native.setBackgroundColor(this.materialBackground ?? this.background); this.materialBackground = undefined }
+    this.watchBackgroundMaterial(material === 'none' ? undefined : material as BackgroundMaterial, effectState)
   }
-  setVibrancy(value: string | null | undefined): void {
+  setVibrancy(value: string | null | undefined, state?: string | null): void {
     const vibrancy = normalizeVibrancy(value)
+    const effectState = normalizeVisualEffectState(state)
     if (this.env.platform !== 'darwin') throw new Error('Electron vibrancy requires macOS')
     this.native.setVibrancy?.(vibrancy)
+    // Electron only reads visualEffectState when it builds the vibrant view, so
+    // an update needs the AppKit bridge to change the existing NSVisualEffectView.
+    if (vibrancy !== null && effectState !== undefined) this.env.appKit().setVisualEffectState(this.native.getNativeWindowHandle(), effectState)
+  }
+  private supportsBackgroundMaterial(): boolean {
+    return this.env.platform === 'win32' && Number(os.release().split('.')[2]) >= 22621
+  }
+  private watchWindowEffects(): void {
+    const material = backgroundMaterialFor(this.config.windowEffects)
+    if (!material || !this.supportsBackgroundMaterial()) return
+    this.watchBackgroundMaterial(material, normalizeWindowEffectState(this.config.windowEffects?.state))
+  }
+  private watchBackgroundMaterial(material: BackgroundMaterial | undefined, state: VisualEffectState | undefined): void {
+    this.material = material
+    // Only "always active" has an Electron-level workaround; DWM exposes no way
+    // to force the inactive look while the window itself is active.
+    const reapply = material !== undefined && state === 'active'
+    if (reapply === this.reapplyMaterial) return
+    this.reapplyMaterial = reapply
+    const emitter = this.native as unknown as NodeJS.EventEmitter
+    if (reapply) {
+      emitter.on('blur', this.onWindowActivity)
+      emitter.on('focus', this.onWindowActivity)
+    } else {
+      emitter.removeListener('blur', this.onWindowActivity)
+      emitter.removeListener('focus', this.onWindowActivity)
+    }
   }
 
   setCursor(changes: Partial<CursorState>): Promise<null> {
@@ -598,6 +642,22 @@ export function normalizeVisualEffectState(value: unknown): VisualEffectState | 
   if (value == null) return undefined
   if (typeof value === 'string' && visualEffectStates.includes(value)) return value as VisualEffectState
   throw new Error(`invalid visual effect state ${String(value)}`)
+}
+const MICA_EFFECTS = new Set(['mica', 'micaDark', 'micaLight'])
+const TABBED_EFFECTS = new Set(['tabbed', 'tabbedDark', 'tabbedLight'])
+const ACRYLIC_EFFECTS = new Set(['acrylic', 'blur'])
+/** The Windows backdrop a Tauri `windowEffects` list resolves to. */
+export function backgroundMaterialFor(value: unknown): BackgroundMaterial | undefined {
+  const effects = Array.isArray((value as { effects?: unknown } | undefined)?.effects)
+    ? ((value as { effects: unknown[] }).effects).filter((effect): effect is string => typeof effect === 'string')
+    : []
+  return effects.some(effect => MICA_EFFECTS.has(effect)) ? 'mica'
+    : effects.some(effect => TABBED_EFFECTS.has(effect)) ? 'tabbed'
+      : effects.some(effect => ACRYLIC_EFFECTS.has(effect)) ? 'acrylic' : undefined
+}
+/** Tauri spells the default state `followsWindowActiveState`; the wire uses Electron's `followWindow`. */
+export function normalizeWindowEffectState(value: unknown): VisualEffectState | undefined {
+  return value === 'followsWindowActiveState' ? 'followWindow' : normalizeVisualEffectState(value)
 }
 export function cssColor(color: unknown): string | undefined {
   if (typeof color === 'string') return color

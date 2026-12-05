@@ -9,7 +9,7 @@ import type { Policies, PopupPlan } from './policy'
 import type { Protocols } from './protocol'
 import type { Transport } from '../socket/transport'
 import { Webview, type WebviewInit, type Webviews } from './webview'
-import { Window, normalizeConstraint, normalizeVibrancy, normalizeVisualEffectState, cssColor, type SizeConstraints, type ConstraintInput, type WindowConfig, type WindowEnvironment, type Windows } from './window'
+import { Window, backgroundMaterialFor, normalizeConstraint, normalizeVibrancy, normalizeVisualEffectState, cssColor, type SizeConstraints, type ConstraintInput, type WindowConfig, type WindowEnvironment, type Windows } from './window'
 import { compactObject } from '../utils'
 
 export interface WindowFactory {
@@ -35,9 +35,6 @@ export interface FactoryDependencies {
 type Params = Record<string, any>
 
 const WINDOW_EVENTS = ['resize', 'move', 'focus', 'blur', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'] as const
-const MICA_EFFECTS = new Set(['mica', 'micaDark', 'micaLight'])
-const TABBED_EFFECTS = new Set(['tabbed', 'tabbedDark', 'tabbedLight'])
-const ACRYLIC_EFFECTS = new Set(['acrylic', 'blur'])
 
 export class Factory implements WindowFactory {
   private readonly customSessions = new Set<Session>()
@@ -237,11 +234,7 @@ export class Factory implements WindowFactory {
     const webview = params.webview ?? {}
     const pageConfig = { ...config, ...compactObject(webview) } as WindowConfig
     const color = cssColor(config.backgroundColor)
-    const effects = (config.windowEffects as { effects?: string[] } | undefined)?.effects ?? []
-    const material = process.platform !== 'win32' ? undefined
-      : effects.some(effect => MICA_EFFECTS.has(effect)) ? 'mica'
-        : effects.some(effect => TABBED_EFFECTS.has(effect)) ? 'tabbed'
-          : effects.some(effect => ACRYLIC_EFFECTS.has(effect)) ? 'acrylic' : undefined
+    const material = process.platform !== 'win32' ? undefined : backgroundMaterialFor(config.windowEffects)
     return {
       title: config.title ?? 'Electron Runtime', useContentSize: true,
       width: Math.max(1, Math.round(config.width ?? 800)), height: Math.max(1, Math.round(config.height ?? 600)),

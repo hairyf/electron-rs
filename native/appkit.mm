@@ -273,6 +273,42 @@ napi_value start_drag(napi_env env, napi_callback_info info) {
   } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
 
+static NSVisualEffectView* find_visual_effect_view(NSView* view) {
+  if ([view isKindOfClass:[NSVisualEffectView class]]) return (NSVisualEffectView*)view;
+  for (NSView* child in view.subviews) {
+    NSVisualEffectView* found = find_visual_effect_view(child);
+    if (found) return found;
+  }
+  return nil;
+}
+
+napi_value set_visual_effect_state(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  char state[16] = {};
+  size_t length = 0;
+  if (!args_for(env, info, 2, args)
+      || napi_get_value_string_utf8(env, args[1], state, sizeof(state), &length) != 0
+      || length >= sizeof(state)) {
+    return fail(env, "setVisualEffectState expects a native window handle and state");
+  }
+  NSVisualEffectState effect;
+  if (strcmp(state, "followWindow") == 0) effect = NSVisualEffectStateFollowsWindowActiveState;
+  else if (strcmp(state, "active") == 0) effect = NSVisualEffectStateActive;
+  else if (strcmp(state, "inactive") == 0) effect = NSVisualEffectStateInactive;
+  else return fail(env, "invalid visual effect state");
+  NSWindow* window = window_for_view(env, args[0]);
+  if (!window) return nullptr;
+  @try {
+    // Electron builds the vibrant view lazily inside the content view; its
+    // visualEffectState is otherwise constructor-only, so reach the view AppKit
+    // already owns instead of recreating the window.
+    NSVisualEffectView* vibrancy = find_visual_effect_view(window.contentView);
+    if (!vibrancy) return fail(env, "the window has no vibrancy view to update");
+    vibrancy.state = effect;
+    return done(env);
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
+}
+
 napi_value is_decorated(napi_env env, napi_callback_info info) {
   napi_value args[1], result = nullptr;
   if (!args_for(env, info, 1, args)) return fail(env, "isDecorated expects a native window handle");
@@ -300,6 +336,7 @@ extern "C" __attribute__((visibility("default"))) napi_value napi_register_modul
     { "setMaximizable", set_maximizable },
     { "isMaximizable", is_maximizable },
     { "setTrafficLightPosition", set_traffic_light_position },
+    { "setVisualEffectState", set_visual_effect_state },
     { "startDrag", start_drag },
   };
   for (const auto& binding : bindings) {
