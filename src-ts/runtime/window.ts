@@ -93,8 +93,9 @@ export class Window extends EventEmitter<WindowEvents> {
   private readonly onWindowActivity = () => {
     // DWM switches acrylic/mica to its inactive look on blur; re-applying the
     // backdrop is the only Electron surface that can nudge it back while the
-    // window is unfocused.
-    if (this.reapplyMaterial && !this.destroyed && this.material) this.native.setBackgroundMaterial?.(this.material)
+    // window is unfocused. It is best effort: the window may be closing.
+    if (!this.reapplyMaterial || this.destroyed || !this.material) return
+    try { this.native.setBackgroundMaterial?.(this.material) } catch {}
   }
   private cursor: CursorState = { visible: true }
   private fullscreenBounds?: FullscreenRestore
@@ -444,8 +445,7 @@ export class Window extends EventEmitter<WindowEvents> {
   setBackgroundMaterial(material: string, state?: string | null): void {
     if (!['none', 'acrylic', 'mica', 'tabbed'].includes(material)) throw new Error('invalid background material')
     const effectState = normalizeVisualEffectState(state)
-    const release = os.release()
-    if (this.env.platform !== 'win32' || Number(release.split('.')[2]) < 22621) throw new Error('Electron background materials require Windows 11 22H2 or later')
+    if (!this.supportsBackgroundMaterial()) throw new Error('Electron background materials require Windows 11 22H2 or later')
     if (material !== 'none' && this.materialBackground === undefined) this.materialBackground = this.background
     this.native.setBackgroundMaterial?.(material as 'none' | 'acrylic' | 'mica' | 'tabbed')
     if (material === 'none') { this.native.setBackgroundColor(this.materialBackground ?? this.background); this.materialBackground = undefined }
@@ -460,9 +460,12 @@ export class Window extends EventEmitter<WindowEvents> {
     // an update needs the AppKit bridge to change the existing NSVisualEffectView.
     if (vibrancy !== null && effectState !== undefined) this.env.appKit().setVisualEffectState(this.native.getNativeWindowHandle(), effectState)
   }
+  private supportsBackgroundMaterial(): boolean {
+    return this.env.platform === 'win32' && Number(os.release().split('.')[2]) >= 22621
+  }
   private watchWindowEffects(): void {
     const material = backgroundMaterialFor(this.config.windowEffects)
-    if (!material) return
+    if (!material || !this.supportsBackgroundMaterial()) return
     this.watchBackgroundMaterial(material, normalizeWindowEffectState(this.config.windowEffects?.state))
   }
   private watchBackgroundMaterial(material: BackgroundMaterial | undefined, state: VisualEffectState | undefined): void {
