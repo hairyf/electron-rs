@@ -39,6 +39,8 @@ fn main() -> Result<(), Error> {
 
 - **Version & output**: `DEFAULT_VERSION` is `44.7.0`. `build()` returns a `PreparedDistribution` containing `directory` and `binary` paths—package the entire `directory`.
 - **Cache vs. runtime**: `build()` may download or reuse a local cache; runtime discovery never downloads or repairs.
+- **Mirror**: `.mirror("https://npmmirror.com/mirrors/electron/")` or the `ELECTRON_MIRROR` environment variable replaces the official GitHub release root; the archive and its `SHASUMS256.txt` are fetched from `<mirror>/v<version>/`.
+- **Architectures**: the target architecture comes from the Cargo target triple, with `loongarch64` mapped to `loong64`; other CPU names pass through so a custom mirror can serve non-official targets.
 - **Native branding default**: Off during `PROFILE=debug` (dev) and on during `PROFILE=release` (prod), matching the build script's `PROFILE` (or `!cfg!(debug_assertions)` outside build scripts).
 - **`.pe(bool)` override**: Takes effect regardless of setter order. `.pe(false)` keeps the stock Electron executable (skipping binary/bundle renaming and native metadata/PE edits; icon and host-executable inputs are unused).
 - **Identity & stale outputs**: `app_name` and `identifier` remain in `electron-rs.json` for runtime identity and profile ownership regardless of `.pe(...)`. A stale branded output is replaced from a compatible stock source/cache rather than renamed back; calling `binary()` with `.pe(false)` on a stale branded output fails until `build()` re-prepares it.

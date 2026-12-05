@@ -54,13 +54,14 @@ pub struct ElectronBuilder {
   paths: Vec<PathBuf>,
   output: Option<PathBuf>,
   resources: Option<PathBuf>,
+  mirror: Option<String>,
   metadata: Metadata,
   pe: Option<bool>,
 }
 
 impl ElectronBuilder {
   pub fn new(version: impl Into<String>) -> Self {
-    Self { version: version.into(), paths: Vec::new(), output: None, resources: None, metadata: Metadata::default(), pe: None }
+    Self { version: version.into(), paths: Vec::new(), output: None, resources: None, mirror: None, metadata: Metadata::default(), pe: None }
   }
 
   /// Add an ordered search path, optionally beginning with `{resources}`.
@@ -69,6 +70,11 @@ impl ElectronBuilder {
   pub fn resources_dir(mut self, path: impl Into<PathBuf>) -> Self { self.resources = Some(path.into()); self }
   /// Override `target/electron/<platform>-<arch>`.
   pub fn output(mut self, path: impl Into<PathBuf>) -> Self { self.output = Some(path.into()); self }
+  /// Override the Electron release download root (the ELECTRON_MIRROR base URL).
+  /// Archives and SHASUMS256.txt resolve from `<mirror>/v<version>/`. This wins
+  /// over the ELECTRON_MIRROR environment variable; without either, the official
+  /// GitHub release URL is used.
+  pub fn mirror(mut self, base: impl Into<String>) -> Self { self.mirror = Some(base.into()); self }
   /// Set the display name applied to the private distribution.
   pub fn app_name(mut self, name: impl Into<String>) -> Self { self.metadata.app_name = Some(name.into()); self }
   /// Set the application identifier used by desktop integration.
@@ -101,6 +107,7 @@ impl ElectronBuilder {
   pub fn build(&self) -> Result<PreparedDistribution, Error> {
     validate_version(&self.version)?;
     let target = DistributionTarget::current()?;
+    let mirror = configured_mirror(self.mirror.as_deref(), std::env::var("ELECTRON_MIRROR").ok());
     let pe = self.pe_enabled();
     let metadata = &self.metadata;
     metadata::validate_for(metadata, &target, pe)?;
@@ -143,7 +150,7 @@ impl ElectronBuilder {
       }
       match source {
         Some(source) => source,
-        None => acquisition::download(&self.version, &target)?,
+        None => acquisition::download(&self.version, &target, mirror.as_deref())?,
       }
     };
     let source = fs::canonicalize(&source)
@@ -261,6 +268,11 @@ macro_rules! electron_binary {
       },
     }
   }};
+}
+
+fn configured_mirror(explicit: Option<&str>, environment: Option<String>) -> Option<String> {
+  explicit.map(str::to_owned).filter(|mirror| !mirror.trim().is_empty())
+    .or_else(|| environment.filter(|mirror| !mirror.trim().is_empty()))
 }
 
 fn pe_enabled_for(explicit: Option<bool>, profile: Option<&str>) -> bool {
@@ -432,6 +444,16 @@ mod tests {
     fs::write(&stock, &bytes).unwrap();
     fs::write(source.join("version"), DEFAULT_VERSION).unwrap();
     (source, stock, bytes)
+  }
+
+  #[test]
+  fn configured_mirror_prefers_an_explicit_value_and_ignores_blank_inputs() {
+    assert_eq!(configured_mirror(Some("https://mirror.invalid/electron"), None).as_deref(), Some("https://mirror.invalid/electron"));
+    assert_eq!(configured_mirror(Some("https://explicit.invalid"), Some("https://env.invalid".into())).as_deref(), Some("https://explicit.invalid"));
+    assert_eq!(configured_mirror(None, Some("https://env.invalid".into())).as_deref(), Some("https://env.invalid"));
+    assert_eq!(configured_mirror(Some("  "), Some("https://env.invalid".into())).as_deref(), Some("https://env.invalid"));
+    assert_eq!(configured_mirror(None, Some("".into())), None);
+    assert_eq!(configured_mirror(None, None), None);
   }
 
   #[test]
