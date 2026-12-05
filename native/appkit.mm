@@ -29,15 +29,23 @@ static char buttonInsetKey;
   NSButton* zoom = [window standardWindowButton:NSWindowZoomButton];
   NSView* container = close.superview.superview;
   if (!close || !mini || !zoom || !container) return;
+  // The inset is the top-left corner of the first button, matching Electron's
+  // `trafficLightPosition`; the titlebar container only has to be tall enough to
+  // keep that corner visible, never taller than the buttons plus the inset.
+  // Button frames live in the container's coordinate space (origin bottom-left),
+  // so the inset is applied against the container height, not the window height.
+  NSRect button = close.frame;
   NSRect frame = container.frame;
-  frame.size.height = close.frame.size.height + self.inset.y;
+  frame.size.height = MAX(frame.size.height, self.inset.y + button.size.height);
   frame.origin.y = window.frame.size.height - frame.size.height;
   if (!NSEqualRects(container.frame, frame)) container.frame = frame;
   CGFloat spacing = mini.frame.origin.x - close.frame.origin.x;
+  CGFloat top = frame.size.height;
   NSButton* buttons[] = { close, mini, zoom };
   for (int i = 0; i < 3; ++i) {
     NSPoint origin = buttons[i].frame.origin;
     origin.x = self.inset.x + i * spacing;
+    origin.y = top - self.inset.y - buttons[i].frame.size.height;
     if (!NSEqualPoints(buttons[i].frame.origin, origin)) [buttons[i] setFrameOrigin:origin];
   }
 }
@@ -282,6 +290,71 @@ static NSVisualEffectView* find_visual_effect_view(NSView* view) {
   return nil;
 }
 
+// The sidebar material is inserted here instead of relying on
+// `BrowserWindow.setVibrancy`: the runtime-created window keeps an opaque
+// background layer that hides Electron's own vibrant view. Owning the view keeps
+// the official combination (clear window + clear webContents + sidebar material)
+// intact for windows created by the Tauri runtime.
+static NSString* const kDshVibrancyIdentifier = @"dsh-vibrancy";
+
+static bool vibrancy_material(const char* name, NSVisualEffectMaterial* material) {
+  if (strcmp(name, "titlebar") == 0) *material = NSVisualEffectMaterialTitlebar;
+  else if (strcmp(name, "selection") == 0) *material = NSVisualEffectMaterialSelection;
+  else if (strcmp(name, "menu") == 0) *material = NSVisualEffectMaterialMenu;
+  else if (strcmp(name, "popover") == 0) *material = NSVisualEffectMaterialPopover;
+  else if (strcmp(name, "sidebar") == 0) *material = NSVisualEffectMaterialSidebar;
+  else if (strcmp(name, "header") == 0) *material = NSVisualEffectMaterialHeaderView;
+  else if (strcmp(name, "sheet") == 0) *material = NSVisualEffectMaterialSheet;
+  else if (strcmp(name, "window") == 0) *material = NSVisualEffectMaterialWindowBackground;
+  else if (strcmp(name, "hud") == 0) *material = NSVisualEffectMaterialHUDWindow;
+  else if (strcmp(name, "fullscreen-ui") == 0) *material = NSVisualEffectMaterialFullScreenUI;
+  else if (strcmp(name, "tooltip") == 0) *material = NSVisualEffectMaterialToolTip;
+  else if (strcmp(name, "content") == 0) *material = NSVisualEffectMaterialContentBackground;
+  else if (strcmp(name, "under-window") == 0) *material = NSVisualEffectMaterialUnderWindowBackground;
+  else if (strcmp(name, "under-page") == 0) *material = NSVisualEffectMaterialUnderPageBackground;
+  else return false;
+  return true;
+}
+
+napi_value apply_vibrancy(napi_env env, napi_callback_info info) {
+  napi_value args[3];
+  char materialName[32] = {}, stateName[16] = {};
+  size_t materialLength = 0, stateLength = 0;
+  if (!args_for(env, info, 3, args)
+      || napi_get_value_string_utf8(env, args[1], materialName, sizeof(materialName), &materialLength) != 0
+      || materialLength >= sizeof(materialName)
+      || napi_get_value_string_utf8(env, args[2], stateName, sizeof(stateName), &stateLength) != 0
+      || stateLength >= sizeof(stateName)) {
+    return fail(env, "applyVibrancy expects a native window handle, material and state");
+  }
+  NSVisualEffectMaterial material;
+  if (!vibrancy_material(materialName, &material)) return fail(env, "invalid vibrancy material");
+  NSVisualEffectState state = NSVisualEffectStateFollowsWindowActiveState;
+  if (strcmp(stateName, "active") == 0) state = NSVisualEffectStateActive;
+  else if (strcmp(stateName, "inactive") == 0) state = NSVisualEffectStateInactive;
+  NSWindow* window = window_for_view(env, args[0]);
+  if (!window) return nullptr;
+  @try {
+    NSView* content = window.contentView;
+    if (!content) return fail(env, "window has no content view");
+    for (NSView* child in [content.subviews copy]) {
+      if ([child.identifier isEqualToString:kDshVibrancyIdentifier]) [child removeFromSuperview];
+    }
+    NSVisualEffectView* view = [[NSVisualEffectView alloc] initWithFrame:content.bounds];
+    view.identifier = kDshVibrancyIdentifier;
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    view.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    view.material = material;
+    view.state = state;
+    [content addSubview:view positioned:NSWindowBelow relativeTo:nil];
+    // Opaque window + clear background: every unpainted pixel shows the material
+    // instead of the desktop, which is what keeps the rounded window shape solid.
+    window.backgroundColor = [NSColor clearColor];
+    [window setOpaque:NO];
+    return done(env);
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
+}
+
 napi_value set_visual_effect_state(napi_env env, napi_callback_info info) {
   napi_value args[2];
   char state[16] = {};
@@ -337,6 +410,7 @@ extern "C" __attribute__((visibility("default"))) napi_value napi_register_modul
     { "isMaximizable", is_maximizable },
     { "setTrafficLightPosition", set_traffic_light_position },
     { "setVisualEffectState", set_visual_effect_state },
+    { "applyVibrancy", apply_vibrancy },
     { "startDrag", start_drag },
   };
   for (const auto& binding : bindings) {

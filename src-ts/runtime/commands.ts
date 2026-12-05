@@ -45,6 +45,7 @@ export function createCommands(ctx: CommandContext): CommandTable {
     ...windowCommands(ctx),
     ...webviewCommands(ctx),
     ...protocolCommands(ctx),
+    ...shortcutCommands(ctx),
     ...appCommands(ctx),
     ...executionCommands(ctx),
   }

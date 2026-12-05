@@ -455,10 +455,25 @@ export class Window extends EventEmitter<WindowEvents> {
     const vibrancy = normalizeVibrancy(value)
     const effectState = normalizeVisualEffectState(state)
     if (this.env.platform !== 'darwin') throw new Error('Electron vibrancy requires macOS')
+    const appKit = this.env.appKit()
+    const handle = this.native.getNativeWindowHandle()
+    // 非透明窗上 Electron 会把窗口底色重置回不透明，把它的 vibrant view 整个盖住；
+    // 与官方「不透明窗 + 全透明底色 + 侧栏材质」对齐的做法是自己插 NSVisualEffectView。
+    if (vibrancy !== null && appKit.applyVibrancy) {
+      appKit.applyVibrancy(handle, vibrancy, effectState ?? 'followWindow')
+      // Electron 给 webContents 铺的底色压在材质上面，必须一起清掉才看得见磨砂。
+      try {
+        this.native.setBackgroundColor('#00000000')
+        const contents = (this.native as unknown as { webContents?: { setBackgroundColor?: (color: string) => void } }).webContents
+        contents?.setBackgroundColor?.('#00000000')
+      }
+      catch {
+        // 早期 Electron 没有 webContents.setBackgroundColor，窗口底色已经清了就够。
+      }
+      return
+    }
     this.native.setVibrancy?.(vibrancy)
-    // Electron only reads visualEffectState when it builds the vibrant view, so
-    // an update needs the AppKit bridge to change the existing NSVisualEffectView.
-    if (vibrancy !== null && effectState !== undefined) this.env.appKit().setVisualEffectState(this.native.getNativeWindowHandle(), effectState)
+    if (vibrancy !== null && effectState !== undefined) appKit.setVisualEffectState(handle, effectState)
   }
   private supportsBackgroundMaterial(): boolean {
     return this.env.platform === 'win32' && Number(os.release().split('.')[2]) >= 22621

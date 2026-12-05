@@ -18,6 +18,8 @@ export interface AppKit {
   isMaximizable(handle: Buffer): boolean
   setTrafficLightPosition(handle: Buffer, x: number, y: number): void
   setVisualEffectState(handle: Buffer, state: 'followWindow' | 'active' | 'inactive'): void
+  /** 原生插入/替换侧栏材质；Electron 在非透明窗上会把自己的 vibrant view 盖掉，所以自己建。 */
+  applyVibrancy?(handle: Buffer, material: string, state: 'followWindow' | 'active' | 'inactive'): void
   startDrag(handle: Buffer): void
 }
 
