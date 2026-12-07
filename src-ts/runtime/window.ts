@@ -462,18 +462,29 @@ export class Window extends EventEmitter<WindowEvents> {
     if (vibrancy !== null && appKit.applyVibrancy) {
       appKit.applyVibrancy(handle, vibrancy, effectState ?? 'followWindow')
       // Electron 给 webContents 铺的底色压在材质上面，必须一起清掉才看得见磨砂。
-      try {
-        this.native.setBackgroundColor('#00000000')
-        const contents = (this.native as unknown as { webContents?: { setBackgroundColor?: (color: string) => void } }).webContents
-        contents?.setBackgroundColor?.('#00000000')
-      }
-      catch {
-        // 早期 Electron 没有 webContents.setBackgroundColor，窗口底色已经清了就够。
-      }
+      this.setSurfaceColor('#00000000')
       return
     }
     this.native.setVibrancy?.(vibrancy)
+    // 自建的材质 view 不归 Electron 管：清材质只调 setVibrancy(null) 会留下 behind-window
+    // 合成层，窗口停在不透明标记为 NO、底色透明的状态且再也回不去（issue #1711）。
+    if (vibrancy === null && appKit.clearVibrancy) {
+      appKit.clearVibrancy(handle)
+      this.setSurfaceColor(this.background)
+      return
+    }
     if (vibrancy !== null && effectState !== undefined) appKit.setVisualEffectState(handle, effectState)
+  }
+  /** 同步窗口与页面的底色；旧版 Electron 没有 webContents.setBackgroundColor。 */
+  private setSurfaceColor(color: string): void {
+    try {
+      this.native.setBackgroundColor(color)
+      const contents = (this.native as unknown as { webContents?: { setBackgroundColor?: (color: string) => void } }).webContents
+      contents?.setBackgroundColor?.(color)
+    }
+    catch {
+      // 早期 Electron 没有 webContents.setBackgroundColor，窗口底色已经设了就够了。
+    }
   }
   private supportsBackgroundMaterial(): boolean {
     return this.env.platform === 'win32' && Number(os.release().split('.')[2]) >= 22621

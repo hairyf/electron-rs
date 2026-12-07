@@ -408,13 +408,28 @@ fn macos_vibrancy_creation_and_updates_follow_the_wire() {
         "an update carries visualEffectState to the AppKit bridge"
     );
     assert_eq!(
+        observed["materialColor"],
+        json!("#00000000"),
+        "applying the material clears the window backing so the blur shows through"
+    );
+    assert_eq!(
         observed["cleared"],
-        json!(["under-window", null]),
-        "clearing the material must send an explicit null"
+        json!([null]),
+        "clearing the material must still ask Electron to drop its own vibrant view"
+    );
+    assert_eq!(
+        observed["clears"],
+        json!(1),
+        "clearing the material must also unmount the self-inserted NSVisualEffectView"
+    );
+    assert_eq!(
+        observed["clearedColor"],
+        json!("rgba(20, 40, 60, 1.000)"),
+        "clearing the material must restore the configured window background"
     );
     assert_eq!(
         observed["clearedStates"],
-        json!(["active"]),
+        json!([]),
         "clearing the material must not touch the effect state"
     );
     assert_eq!(

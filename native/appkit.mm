@@ -297,6 +297,32 @@ static NSVisualEffectView* find_visual_effect_view(NSView* view) {
 // intact for windows created by the Tauri runtime.
 static NSString* const kDshVibrancyIdentifier = @"dsh-vibrancy";
 
+// Applying the material also rewrites the window background and its opaque flag.
+// The view is invisible to Electron, so only this side can undo those writes; keep
+// the original appearance (`backgroundColor`, `isOpaque`) to restore it verbatim.
+static char vibrancyAppearanceKey;
+
+static void remember_window_appearance(NSWindow* window) {
+  if (objc_getAssociatedObject(window, &vibrancyAppearanceKey)) return;
+  objc_setAssociatedObject(window, &vibrancyAppearanceKey,
+                           @[window.backgroundColor ?: [NSNull null], @(window.isOpaque)],
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void restore_window_appearance(NSWindow* window) {
+  NSArray* saved = objc_getAssociatedObject(window, &vibrancyAppearanceKey);
+  if (!saved) return;
+  objc_setAssociatedObject(window, &vibrancyAppearanceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (saved[0] != [NSNull null]) window.backgroundColor = (NSColor*)saved[0];
+  [window setOpaque:[saved[1] boolValue]];
+}
+
+static void remove_vibrancy_views(NSWindow* window) {
+  for (NSView* child in [window.contentView.subviews copy]) {
+    if ([child.identifier isEqualToString:kDshVibrancyIdentifier]) [child removeFromSuperview];
+  }
+}
+
 static bool vibrancy_material(const char* name, NSVisualEffectMaterial* material) {
   if (strcmp(name, "titlebar") == 0) *material = NSVisualEffectMaterialTitlebar;
   else if (strcmp(name, "selection") == 0) *material = NSVisualEffectMaterialSelection;
@@ -337,9 +363,8 @@ napi_value apply_vibrancy(napi_env env, napi_callback_info info) {
   @try {
     NSView* content = window.contentView;
     if (!content) return fail(env, "window has no content view");
-    for (NSView* child in [content.subviews copy]) {
-      if ([child.identifier isEqualToString:kDshVibrancyIdentifier]) [child removeFromSuperview];
-    }
+    remember_window_appearance(window);
+    remove_vibrancy_views(window);
     NSVisualEffectView* view = [[NSVisualEffectView alloc] initWithFrame:content.bounds];
     view.identifier = kDshVibrancyIdentifier;
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -351,6 +376,18 @@ napi_value apply_vibrancy(napi_env env, napi_callback_info info) {
     // instead of the desktop, which is what keeps the rounded window shape solid.
     window.backgroundColor = [NSColor clearColor];
     [window setOpaque:NO];
+    return done(env);
+  } @catch (NSException* exception) { return fail_exception(env, exception); }
+}
+
+napi_value clear_vibrancy(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  if (!args_for(env, info, 1, args)) return fail(env, "clearVibrancy expects a native window handle");
+  NSWindow* window = window_for_view(env, args[0]);
+  if (!window) return nullptr;
+  @try {
+    remove_vibrancy_views(window);
+    restore_window_appearance(window);
     return done(env);
   } @catch (NSException* exception) { return fail_exception(env, exception); }
 }
@@ -411,6 +448,7 @@ extern "C" __attribute__((visibility("default"))) napi_value napi_register_modul
     { "setTrafficLightPosition", set_traffic_light_position },
     { "setVisualEffectState", set_visual_effect_state },
     { "applyVibrancy", apply_vibrancy },
+    { "clearVibrancy", clear_vibrancy },
     { "startDrag", start_drag },
   };
   for (const auto& binding : bindings) {

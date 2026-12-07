@@ -20,6 +20,8 @@ export interface AppKit {
   setVisualEffectState(handle: Buffer, state: 'followWindow' | 'active' | 'inactive'): void
   /** 原生插入/替换侧栏材质；Electron 在非透明窗上会把自己的 vibrant view 盖掉，所以自己建。 */
   applyVibrancy?(handle: Buffer, material: string, state: 'followWindow' | 'active' | 'inactive'): void
+  /** 摘掉 applyVibrancy 插的材质，并把窗口底色与不透明标记还原成插入前的样子。 */
+  clearVibrancy?(handle: Buffer): void
   startDrag(handle: Buffer): void
 }
 
